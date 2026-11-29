@@ -1,0 +1,47 @@
+# 第五轮入口统一诊断验收（2026-11-24，第二轮补充）
+
+## 范围与边界
+- 只读验收 `bash start.sh` 与 `startup_diag.py`；实现代码归实现代理，本侧只维护
+  `test_startup_entry.py`，未改生产代码、既有测试、运行凭证、业务 state，未提交推送。
+- 未做：导航真实浏览器、发推理 prompt、写真实 state、杀真实 monitor/AI、发消息/电话、清 cookies/seen。
+
+## 测试计数与执行方式（本侧 59 例，全部 OK）
+| 分组 | 例数 | 执行方式 |
+|---|---|---|
+| ShellEntryTests | 15 | 真实 `bash start.sh` 子进程；沙盒内 python3/各脚本为桩，临时 HOME/PATH/pidfile |
+| RealPipelineTests | 9 | 真实 start.sh + 真实 startup_diag/cdp_client/project_config/read_oncall_chat/ticket_notify/deploy_check 复制进沙盒；fake lark-cli/doubao/fakechrome/ps + 自架 fake CDP(HTTP+最小 WS)；恢复用 PTY |
+| DiagConfigDeps / Lark / Doubao / Browser / Notify / Orchestration / Recovery / Main | 35 | 进程内 mock 替换 CLI/CDP/ps/进程扫描，不 subprocess |
+
+运行：`.venv/bin/python -m unittest test_startup_entry`
+
+## RealPipelineTests 真实管线矩阵（外部依赖全桩，脚本/模块真实执行）
+| 场景 | 退出码 | 管线证据 |
+|---|---|---|
+| 依赖缺失（doubao CLI 不在 PATH/不可达） | 1 | diag 子进程 JSON exit_code=1，关键依赖检查点名 doubao |
+| 本人令牌缺失（fake lark-cli 返回 authentication/token_missing） | 2 | 本人身份检查退 2，未进浏览器/提醒 |
+| 接待页 DOM 已渲染（非交互） | 0 | fake CDP 回接待正文；off 跳过提醒前置；不起 watcher |
+| 扫码登录 DOM（非交互、无 recover） | 4 | 正文命中扫码标记；不进 headed 恢复 |
+| 错误 profile 进程（同端口、不同 user-data-dir） | 6 | ps 种子行归属不匹配，拒绝自动切模式 |
+| 失效→headed→回跳→headless 复检 | 0 | PTY + --recover-on-login；fake CDP 首次轮询登录态、第二次回跳接待页；真实 recover_headed_login 走 ensure_chrome/_open_page/stop_browser/headless ensure/复检 |
+| 恢复超时（GLATA_LOGIN_WAIT=2） | 7 | 有界窗口超时退 7；profile 目录保留未删 |
+| 已有 monitor 短路 | 0 | ps 种子 watch_and_run 行 + .watch.pid；非 diagnose 不重复启动 |
+| `bash start.sh --diagnose` 分流 | 0 | 真实 start.sh exec 真实 diag；无 .watch.pid 落盘 |
+
+## Shell 契约锁定（off / human / all 不可退）
+- 默认 off：不调 ticket_notify --check，watcher 参数 `--notify-mode off`。
+- `-at`：先过 ticket_notify --check，watcher 参数 `--notify-mode human`（G1 已由实现侧修复，断言通过）。
+- `-at all`：过提醒前置，watcher 参数 `--notify-mode all`。
+- 复用/冲突：同模式复用 0；off↔all 冲突 2，不新起进程。
+
+## 全量回归
+- `.venv/bin/python -m unittest discover -s . -p "test_*.py"`：**188 tests OK**（上一轮 177/2 failures 已随 G1 修复与夹具补齐转绿）。
+
+## 残留说明与限制（不夸大实机恢复）
+- L1（次要）：main 委托本人 OAuth 前无外层 TTY 守卫；非 TTY 也会进入 recover_user_auth，由其内部守卫退 4。行为与测试一致，建议条件中补 `sys.stdin.isatty()`。
+- L2：子进程 headed 恢复用 fake ps 把浏览器模式报为 unknown，绕过了 ensure_chrome「headless 在线不可同时开 headed」的抛错分支；该头/尾切换守卫仅在 mock 层覆盖。本轮未在真实机器上跑 headed 扫码登录。
+- L3：test_ticket_notify 套件结束后遗留 3 个 fakebin watcher 桩进程（off/human/all，/var/folders/.../glata-notify-test-*），属实现侧夹具未回收；本侧未清理、未触碰。本人 realpipe/entry 沙盒进程与临时目录均已回收。
+- L4：模型健康分层不变：默认不发 prompt，文案区分「登录/目录可用」与「推理健康未探测」；仅 GLATA_INFERENCE_HEALTH=1 才隔离目录探测。
+
+## 实时只读快照（验收时点）
+- 真实 monitor PID 40681 `python3 watch_and_run.py --interval 2 --notify-mode off` 存活；专用浏览器 PID 39882 headless=new / 9222 / ~/.glata_cdp_profile 存活；测试未停止、未重启、未导航。
+- 业务 state 由真实 monitor 自行推进；测试未写 .watch_state.json / .ticket_cache.json / cookies / seen。

@@ -1,0 +1,362 @@
+diff --git a/README.md b/README.md
+index 24d4252..8e6e293 100644
+--- a/README.md
++++ b/README.md
+@@ -137,7 +137,7 @@ python3 ticket_notify.py --check  # 仅鉴权、读成员、确认目标；不
+ 
+ ## AI、OCR 与告警参考
+ 
+-默认模型保持 `DeepSeek V4.1 Flash`。提示词要求浓缩问题与补充信息各不超过 100 字，先找内部资料，未找到再查互联网；字数由模型生成，尚无自动逐项字数验收。
++默认模型保持 `DeepSeek V4.1 Flash`，唯一默认值定义在 `project_config.py`。可在 `config.local.json` 用 `ai_model` 指定模型；优先级：CLI `--model` 显式传参 > 配置 `ai_model` > 内置默认。模型名仅允许字母数字与空格 `. / _ - + :`，空值、非法字符或目录不可用会明确报错，不静默回退默认。提示词要求浓缩问题与补充信息各不超过 100 字，先找内部资料，未找到再查互联网；字数由模型生成，尚无自动逐项字数验收。
+ 
+ 聊天记录是输入主体；OpenAPI 不可见的 Copilot 摘要不补造。截图使用 macOS Vision OCR，失败时尝试 Tesseract；OCR 存在误识别和长度裁剪，图片占位符不能被当作已识别文字。
+ 
+diff --git a/config.example.json b/config.example.json
+index 6c285b0..26dce1e 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -6,5 +6,6 @@
+   "target_user_ids": [],
+   "bot_app_id": "",
+   "notify_chat_id": "",
+-  "alert_reference_chat_id": ""
++  "alert_reference_chat_id": "",
++  "ai_model": "DeepSeek V4.1 Flash"
+ }
+diff --git a/oncall_ai_summary.py b/oncall_ai_summary.py
+index f33192c..9ba8294 100644
+--- a/oncall_ai_summary.py
++++ b/oncall_ai_summary.py
+@@ -6,7 +6,7 @@
+ 流程:
+   1. 取聊天记录（--chat-id 直接读 / --message-id 指定卡片 / 默认最新卡片）
+   2. 聊天记录写入临时文件（oncall_chats/<key>_chat.txt）
+-  3. 组装提示词，调用 `doubao -p <prompt> --model "DeepSeek V4.1 Flash"`
++  3. 组装提示词，调用 `doubao -p <prompt> --model <模型名>`
+   4. 过滤 cli 元数据，输出并落盘（oncall_chats/<key>_summary.md）
+ 
+ 用法:
+@@ -29,13 +29,34 @@ from ai_task_guard import (task_key, task_lock, TaskBusy, StateError, read_json,
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import read_oncall_chat as core
+ 
+-from project_config import get_setting
++from project_config import get_setting, get_ai_model, is_valid_model_name
++
++try:
++    import ticket_history as history_mod
++except Exception:  # 旧环境缺模块时保持原有行为
++    history_mod = None
+ 
+ DOUBAO_BIN = os.environ.get("DOUBAO_CLI_BIN", "doubao")
+-MODEL = "DeepSeek V4.1 Flash"
++# 模型默认取自 project_config 唯一权威来源；CLI --model 显式覆盖优先于本值。
++MODEL = get_ai_model()
+ ALERT_REFERENCE_CHAT_ID = get_setting("alert_reference_chat_id")
+ 
+-PROMPT_TPL = """你现在是一个字节跳动网络工程师，需要根据聊天记录生成浓缩问题和补充信息，均不超过100字，然后根据浓缩后的问题查询内部资料，是否有对应的案例和解决办法，如果内部资料搜索不到再搜索互联网。
++PROMPT_TPL = """你现在是一个字节跳动网络工程师。输入是本单 IT 值班号的完整聊天记录，以及本地召回的疑似历史工单。请按三步工作，不要跳步。
++
++【第一步：历史工单对齐（必须最先做）】
++见文末【历史工单候选】。逐条比对强特征：错误码原文、证书 CN/issuer、目标域名/URL、报错原文、影响范围、报告人/职场。
++- 判定为同一问题：写“同一问题：IT-xxxxx”，先复用该单已确认的结论与下一步，再说明本单新增证据是补充还是推翻。
++- 只是相似、证据不足：写“疑似同一问题（未确认）”，并列出缺哪一条证据。
++- 都不匹配：写“未匹配到历史同类工单”，再继续后面的检索。
++- 历史工单的报错原文属于“同类案例”来源，不得当作本单聊天记录原文；历史结论也不得当作本单已确认事实。
++
++【第二步：浓缩问题与检索特征】
++- 浓缩问题和补充信息各不超过100字（给人看）。
++- 另列“检索特征”（不限字数）：错误码原文、证书 CN/issuer、目标域名/URL、解析 IP、报错原文、影响范围（单人/多人/整个职场）。
++- 检索 query 必须包含上述强特征，不得只保留“打不开/连不上/访问不了”这类泛化描述；允许比浓缩问题更长。
++
++【第三步：检索顺序】
++1) 历史工单（已召回，含本地历史分析报告）；2) 企业内部资料；3) 公开资料——只有内部确实查不到才用公网，并标明“公开资料”。内部检索无结果时说明覆盖了哪些来源，不得直接断言“不存在”。
+ 
+ 【告警参考来源】
+ 告警群会话 ID：{alert_reference_chat_id}。查询内部资料时，同时将此群作为告警参考来源，按本单问题涉及的系统/服务、故障现象和相关时间检索直接相关的告警消息。
+@@ -44,12 +65,25 @@ PROMPT_TPL = """你现在是一个字节跳动网络工程师，需要根据聊
+ 
+ 【引用约束（必须遵守）】
+ 1. 引用任何报错原文时，必须标明来源归属：①本单聊天记录原文；②本单截图（聊天记录里只有 [Image: img_xxx] 占位符，看不到图中文字）；③同类案例工单/内部文档；④告警参考来源。不得把其他工单或告警群的报错原文当作本单原文复述。
+-2. 聊天记录中的 [Image: img_xxx] 只是图片占位符，你无法看到图中文字。不得声称读到了图片内容；若需要图中信息，只能标注"需人工看图确认"。
++2. 聊天记录中的 [Image: img_xxx] 只是图片占位符，你无法看到图中文字。不得声称读到了图片内容；若需要图中信息，只能标注“需人工看图确认”。
+ 3. 引用内部检索结果时，给出工单号或文档标题/链接。当内部案例结论与本单可见证据不一致时，明确指出不一致，不要强行统一。
+-4. 本单证据不足以判断的部分，直接写"未确认"，不要用其他案例的结论补齐。
++4. 本单证据不足以判断的部分，直接写“未确认”，不要用其他案例的结论补齐。
++5. 引用历史工单或本地历史分析报告时，写明工单号与报告文件名；与历史结论冲突时并列呈现，不得只保留一方。
++
++【输出结构（按此分节）】
++## 一、历史工单对齐
++## 二、浓缩问题与补充信息
++## 三、检索特征
++## 四、内部资料检索结果
++## 五、告警参考来源
++## 六、不一致与未确认
++## 七、建议下一步
+ 
+ /#聊天记录内容 #/
+ {chat}
++
++【历史工单候选（本地召回，仅作参考，不是本单原文）】
++{history}
+ """
+ 
+ # 超时后同一会话已经收到过完整问题。重试只请求续写，避免把整段聊天记录和问题再发一遍，
+@@ -243,12 +277,15 @@ def main():
+                     help="聊天记录起始时间（ISO8601，如 2026-11-05T17:10:00+08:00）；不传则用工单页的转人工时间")
+     ap.add_argument("--no-ocr", action="store_true", help="不对群内图片做本地 OCR")
+     ap.add_argument("--timeout", type=int, default=420, help="doubao cli 超时秒数，默认 420（复杂检索可能超过 300s）")
+-    ap.add_argument("--model", default=MODEL, help="模型，默认 DeepSeek V4.1 Flash")
++    ap.add_argument("--model", default=MODEL, help="模型；CLI 显式传入优先于 config.local.json 的 ai_model")
+     ap.add_argument("--dry-run", action="store_true", help="只打印提示词，不调 doubao")
+     ap.add_argument("--task-key", default=None, help="监控传入的同工单同轮次幂等键；通常无需手动指定")
+     ap.add_argument("--raw", action="store_true", help="原样输出 doubao cli 的 stdout（不过滤元数据）")
+     args = ap.parse_args()
+ 
++    if not is_valid_model_name(args.model):
++        ap.error("模型名非法（仅允许字母数字与空格 . / _ - + :，不接受 shell 元字符）：%s" % args.model)
++
+     t0 = time.time()
+     runner = core.LarkRunner()
+ 
+@@ -324,8 +361,20 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
+     atomic_text(chat_path, chat_text)
+     core.log("[temp] 聊天记录已临时存储: %s (%d 字)" % (chat_path, len(chat_text)))
+ 
++    history_block = "（未启用本地历史工单召回）"
++    if history_mod:
++        try:
++            history_block = history_mod.build_block(chat_text, ticket=ticket, chat_id=chat_id)
++            core.log("[history] 历史工单候选: %s"
++                     % ("; ".join(x.split("｜")[0] for x in history_block.splitlines()
++                                  if x[:1].isdigit()) or "无"))
++        except Exception as exc:
++            core.log("[warn] 历史工单召回失败: %s" % type(exc).__name__)
++            history_block = "（历史工单召回失败，本次跳过）"
++
+     # 只用纯聊天记录（Copilot 摘要段已略去，OpenAPI 取不到该消息）
+-    prompt = PROMPT_TPL.format(chat=chat_text, alert_reference_chat_id=ALERT_REFERENCE_CHAT_ID)
++    prompt = PROMPT_TPL.format(chat=chat_text, alert_reference_chat_id=ALERT_REFERENCE_CHAT_ID,
++                                   history=history_block)
+ 
+     if args.dry_run:
+         print(prompt)
+@@ -378,6 +427,12 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
+     report_text += "- 群: %s (%s)\n\n---\n\n%s\n" % (chat_name or "-", chat_id, answer)
+     atomic_text(summary_path, report_text)
+ 
++    if history_mod:
++        try:
++            history_mod.register_insight(ticket, chat_id=chat_id, chat_text=chat_text)
++        except Exception:
++            pass
++
+     print("")
+     print("=" * 72)
+     print("值班号: %s (%s)" % (chat_name or "-", chat_id))
+diff --git a/project_config.py b/project_config.py
+index 26dbdd9..c24856a 100644
+--- a/project_config.py
++++ b/project_config.py
+@@ -23,6 +23,36 @@ ENV_KEYS = {
+     "alert_reference_chat_id": "GLATA_ALERT_REFERENCE_CHAT_ID",
+ }
+ 
++# 唯一模型默认来源；watch / oncall_ai_summary / startup_diag 均不得各自硬编码默认。
++DEFAULT_AI_MODEL = "DeepSeek V4.1 Flash"
++# 模型名允许字母数字及常见分隔符；拒绝 shell 元字符，argv 以列表传递不做命令拼接。
++MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ./_\-+:]{0,63}$")
++
++
++def is_valid_model_name(name):
++    return isinstance(name, str) and bool(MODEL_NAME_RE.fullmatch(name.strip()))
++
++
++def get_ai_model():
++    """解析 AI 模型：CLI --model 显式优先于本配置；此处只负责 JSON 配置与默认。
++
++    - 缺字段（老配置）：兼容返回内置默认 DEFAULT_AI_MODEL。
++    - 字段存在但为空/空白：明确报错，不静默回退默认。
++    - 含非法字符：报错，不回退。
++    """
++    data = load_local()
++    if "ai_model" not in data:
++        return DEFAULT_AI_MODEL
++    value = data["ai_model"]
++    if not isinstance(value, str):
++        raise ValueError("ai_model 必须为字符串；当前类型 %s" % type(value).__name__)
++    name = value.strip()
++    if not name:
++        raise ValueError("ai_model 配置为空：请填写合法模型名，或删除该项以使用默认模型 %s" % DEFAULT_AI_MODEL)
++    if not MODEL_NAME_RE.fullmatch(name):
++        raise ValueError("ai_model 模型名含非法字符：%s（仅允许字母数字与空格 . / _ - + :）" % name)
++    return name
++
+ 
+ @lru_cache(maxsize=1)
+ def load_local():
+@@ -79,6 +109,8 @@ def check_config():
+         value = get_setting(key)
+         if value and (not isinstance(value, str) or not re.fullmatch(prefix + r"_[A-Za-z0-9]+", value)):
+             raise ValueError("可选配置 %s 格式无效，请填写真实值或留空" % key)
++    # ai_model：缺字段兼容默认；空/非法在此明确报错，不静默回退。
++    get_ai_model()
+ 
+ 
+ def check_guidance(valid):
+diff --git a/watch_and_run.py b/watch_and_run.py
+index d5e2d61..2f15a66 100644
+--- a/watch_and_run.py
++++ b/watch_and_run.py
+@@ -14,7 +14,7 @@
+   python3 watch_and_run.py --once             # 只跑一轮（自测用）
+   python3 watch_and_run.py --run-existing     # 启动时把已有未处理卡片也补跑一遍
+   python3 watch_and_run.py --interval 30      # 30s 轮询
+-  python3 watch_and_run.py --no-ocr --model "DeepSeek V4.1 Flash"
++  python3 watch_and_run.py --no-ocr --model <模型名>
+ 
+ 退出：Ctrl+C
+ """
+@@ -30,6 +30,7 @@ import time
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import read_oncall_chat as core
+ from ai_task_guard import task_key, atomic_text, read_json, StateError
++from project_config import get_ai_model, is_valid_model_name
+ 
+ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ AI_SCRIPT = os.path.join(BASE_DIR, "oncall_ai_summary.py")
+@@ -103,9 +104,15 @@ def fetch_cards(runner, page_size=50, notifier=None):
+ # ---------- 定位值班号 ----------
+ 
+ def locate_group(runner, card, cache):
+-    """返回 (group, cache, info, reason)；group 为 None 表示定位失败。
++    """返回 (group, cache, info, reason)；group 为 None 表示定位失败或可忽略。
+ 
+     唯一路径：卡片工单号 -> 工单页权威 chat_id / 转人工时间，不猜群名。
++    reason 分类：
++      - ticket_page       工单页取到值班号会话；
++      - alert_ticket      告警工单，确无值班号，可忽略；
++      - resolved_no_session 页面经确认的明确无会话标记，可忽略；
++      - no_ticket_no      卡片缺工单号，可忽略；
++      - ticket_page_failed 授权/加载/解析失败，必须重试，不可跳过。
+     """
+     info = core.parse_card(card.get("content", ""), card.get("mentions") or [])
+ 
+@@ -118,6 +125,13 @@ def locate_group(runner, card, cache):
+                         alert_only=bool(tmeta.get("alert_only")))
+         if tmeta and tmeta.get("alert_only"):
+             return None, cache, info, "alert_ticket"
++        if tmeta and (tmeta.get("explicit_no_session") or tmeta.get("no_session")) \
++                and not tmeta.get("chat_id"):
++            info["transfer_time"] = tmeta.get("transfer_time")
++            info["session_end_time"] = tmeta.get("session_end_time")
++            info["closed"] = bool(tmeta.get("closed"))
++            info["closure_type"] = tmeta.get("closure_type")
++            return None, cache, info, "resolved_no_session"
+         if tmeta and tmeta.get("chat_id"):
+             info["transfer_time"] = tmeta.get("transfer_time")
+             info["session_end_time"] = tmeta.get("session_end_time")
+@@ -132,6 +146,8 @@ def locate_group(runner, card, cache):
+     rname, rid = info.get("reporter_name"), info.get("reporter_open_id")
+     if not tno:
+         return None, cache, info, "no_ticket_no"
++    failure = core.ticket_failure(tno) or {}
++    info["ticket_fail_reason"] = failure.get("reason")
+     return None, cache, info, "ticket_page_failed"
+ 
+ 
+@@ -245,9 +261,11 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+     # 之前待定（Glata 还没拉进群）的卡片，到重试时间才重新尝试；正在后台跑的不重投
+     now = time.time()
+     retry_ids = [k for k, v in state["pending"].items()
+-                 if v.get("retry", 0) < RETRY_MAX
+-                 and v.get("state") != "running"
++                 if v.get("state") != "running"
+                  and v.get("next_retry", 0) <= now
++                 # 登录失效属外部依赖，单独计数，不受定位预算上限约束
++                 and (v.get("fail_reason") == core.TICKET_FAIL_LOGIN
++                      or v.get("retry", 0) < RETRY_MAX)
+                  and k not in jobs]
+     retry_cards = [c for c in cards if c.get("message_id") in retry_ids]
+     by_id = {}
+@@ -296,6 +314,13 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+                 state["pending"].pop(mid, None)
+                 save_state(state)
+                 continue
++            if err == "resolved_no_session":
++                log("[skip] %s 页面明确标记无活跃值班号会话，不重试"
++                    % info.get("ticket_no"))
++                state["seen"].append(mid)
++                state["pending"].pop(mid, None)
++                save_state(state)
++                continue
+             if group and info.get("closed"):
+                 log("[skip] %s 工单已结束（%s），值班号群已关闭，不再拉取"
+                     % (info.get("ticket_no"), info.get("closure_type") or "-"))
+@@ -304,16 +329,38 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+                 save_state(state)
+                 continue
+             if not group:
+-                n = state["pending"].get(mid, {}).get("retry", 0) + 1
+-                if n >= RETRY_MAX:
+-                    log("[giveup] %s 重试 %d 次仍读不到工单页 chat_id，放弃" % (mid, RETRY_MAX))
+-                    state["seen"].append(mid)
+-                    state["pending"].pop(mid, None)
++                prev = state["pending"].get(mid, {})
++                reason = info.get("ticket_fail_reason")
++                reason_labels = {
++                    core.TICKET_FAIL_LOAD: "工单页加载失败",
++                    core.TICKET_FAIL_PARSE: "工单页字段未就绪",
++                }
++                if reason == core.TICKET_FAIL_LOGIN:
++                    # 授权失效是外部登录态问题，不是工单本身无会话：单独认证计数，
++                    # 不增长定位预算、不 giveup、不入 seen；登录恢复后随下一轮正常重试。
++                    auth_n = prev.get("auth_retry", 0) + 1
++                    state["pending"][mid] = {
++                        "retry": prev.get("retry", 0),
++                        "auth_retry": auth_n,
++                        "at": card.get("create_time"),
++                        "next_retry": time.time() + RETRY_GAP,
++                        "fail_reason": reason,
++                    }
++                    log("[auth] 工单页登录态失效，认证等待第 %d 次（不计入定位预算），%ds 后重试"
++                        % (auth_n, RETRY_GAP))
+                 else:
+-                    state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
+-                                             "next_retry": time.time() + RETRY_GAP}
+-                    log("[pending] 工单页未取到 chat_id，第 %d 次，%ds 后重试"
+-                        % (n, RETRY_GAP))
++                    n = prev.get("retry", 0) + 1
++                    label = reason_labels.get(reason, "工单页未取到 chat_id")
++                    if n >= RETRY_MAX:
++                        log("[giveup] %s 重试 %d 次仍读不到工单页（%s），放弃"
++                            % (mid, RETRY_MAX, label))
++                        state["seen"].append(mid)
++                        state["pending"].pop(mid, None)
++                    else:
++                        state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
++                                                 "next_retry": time.time() + RETRY_GAP,
++                                                 "fail_reason": reason}
++                        log("[pending] %s，第 %d 次，%ds 后重试" % (label, n, RETRY_GAP))
+                 save_state(state)
+                 continue
+ 
+@@ -388,7 +435,8 @@ def main():
+     ap.add_argument("--interval", type=int, default=2, help="轮询间隔秒数，默认 2")
+     ap.add_argument("--once", action="store_true", help="只跑一轮就退出（自测用）")
+     ap.add_argument("--run-existing", action="store_true", help="启动时把已有未处理卡片也补跑")
+-    ap.add_argument("--model", default="DeepSeek V4.1 Flash", help="doubao 模型")
++    ap.add_argument("--model", default=get_ai_model(),
++                    help="doubao 模型；CLI 显式传入优先于 config.local.json 的 ai_model")
+     ap.add_argument("--timeout", type=int, default=420, help="单次 AI 超时秒数")
+     ap.add_argument("--workers", type=int, default=3, help="同时并行分析的工单数，默认 3")
+     ap.add_argument("--limit", type=int, default=None, help="透传给阶段3 的 --limit（默认不传=全部）")
+@@ -399,6 +447,8 @@ def main():
+     ap.add_argument("-at", nargs="?", const="human", choices=("human", "all"), default=None,
+                     help="-at 仅人工工单；-at all 包含告警（均仅 @本人）")
+     args = ap.parse_args()
++    if not is_valid_model_name(args.model):
++        ap.error("模型名非法（仅允许字母数字与空格 . / _ - + :，不接受 shell 元字符）：%s" % args.model)
+     if args.at:
+         args.notify_mode = args.at
+ 

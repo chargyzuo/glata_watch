@@ -1,0 +1,146 @@
+# 模型可配置 + 告警历史窗口 + 技能三态 fail-closed 增量验收说明
+
+日期：2026-11-25
+范围：`/Users/bytedance/glata_watch` 本地离线验收；未真实推理、未取工单、未打电话、未触达交换机或网络。
+
+## 一、本轮已落地（中央 slice）
+
+### 1. 模型配置同源
+- 默认模型唯一来源：`project_config.py` `DEFAULT_AI_MODEL = "DeepSeek V4.1 Flash"`，未改动默认值。
+- 解析与校验：`project_config.py` `get_ai_model(override=None)`。
+  - 优先级：CLI `--model` 显式合法非空 > JSON `ai_model` > 内置默认。
+  - 缺字段兼容回落默认；空串/纯空白/非字符串/非法字符明确 `ValueError`，不回退。
+  - 模型名正则：字母数字与空格 `. / _ - + :`，拒绝 shell 元字符。
+- argv 全程 list 透传，无 shell 拼接：`oncall_ai_summary.py` doubao 命令段；`watch_and_run.py` `--model` 透传给 AI 子进程。
+- 诊断别名同源：`startup_diag.py` 模型目标取 `project_config.get_ai_model()`。
+
+### 2. 告警历史窗口中央接线
+- 窗口天数：`project_config.py` `get_alert_history_days()`，正整数 1..30，默认 3；缺字段兼容 3，显式 null/空串/0/越界/非整数拒绝。
+- 中央拉取：`oncall_ai_summary.py` `_fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None)`。
+  - 窗口时刻由本次运行固定 `t0` 传入（`oncall_ai_summary.py`，`now=t0`），分页/裁剪期间不再另取 `time.time()`。
+  - 按滚动窗口分页拉告警参考群 → helper 本地裁剪 → 两级 code gate（时间 + 强特征相关）→ `build_reference_block` 注入 prompt。
+  - 有告警群但拉取失败/空结果：建立带窗口的空 `ReferenceResult`（`oncall_ai_summary.py`），不是 `result=None` 全放。
+- 落盘硬 gate：`oncall_ai_summary.py`。
+  - `alert_result is None` 时归一为空池，避免旧路径绕过。
+  - `gate_summary` `ok=False` 直接 `return 11` 阻止落盘；blocked 只记原因类别，不回显真实标识。
+  - 无告警群时同样走空池：未知 `[alert-ref:...]` 标记/告警群链接拒绝；本单自己的裸消息 ID、墙钟时间、非告警群链接不误伤（helper 纯函数判定）。
+- 关键模块缺失 fail-closed：`oncall_ai_summary.py`。`alert_history_window` 导入失败置 `None` 时，main 在 runner / 取票 / CLI 之前 `return 13`，不跳过硬审计。
+- 超时续写边界：`oncall_ai_summary.py` `_timeout_continue_prompt(...)`。复用既有 `--resume` 会话、不清历史，但续写提示词带上本轮 t0 滚动窗口（`days`）与「只能引用本轮 provided alert block」边界；未在告警段落出现的标记/ID/群链接不得写入。
+
+### 3. 技能三态 fail-closed（入口守卫）
+- 策略 accessor：`project_config.py` `get_skill_execution_policy()`。
+  - `null` = legacy；`[]` = deny_all；非空 = requested。
+  - `execution_supported: False`（运行时无强门禁，恒不承诺隔离）。
+  - `ai_execution_allowed: state == "legacy"`。
+  - `executable` 仅保留兼容别名，不再表达整条 AI 可否执行。
+- oncall 入口守卫：`oncall_ai_summary.py`。
+  - 在创建 `LarkRunner`、`resolve_target`、会话 state、工单读取、doubao CLI 之前判定。
+  - 非法描述符 `ValueError` 返回 1；deny_all/requested 返回 12。
+  - 非 legacy：不创建 AI session、不写 state、不取票、不调 CLI；legacy 保留旧 AI，但不新增授权、不声明强隔离。
+- 启动诊断预检：`startup_diag.py` `check_skill_policy()`，排在 `check_doubao_model()` 之前。
+  - non-legacy 非零退出（`EXIT_SKILL=8`），next action 仅配置/预览，不发起 CLI 探测。
+- 描述符严格校验：`project_config.py` `get_allowed_skills()`；builder 侧 `prompt_builder.py` 同名二次校验。
+  - 技能名枚举仅 `switch-mcp`（`ALLOWED_SKILL_NAMES`），不接受任意路径/server/注入。
+  - `mode` 仅 `read_only`，不再放行 `read_write`。
+  - `purpose` 必须为 1..128 字纯字符串，不含控制字符。
+  - `allowed_actions` 非空、无重复、只允许 `lookup/search/reverse/display`。
+
+### 4. builder 同源
+- `prompt_builder.py` `build_prompt_sections(...)`；`build_prompt(**kwargs)`。
+- 实际 prompt 与预览共用同一组 sections 固定顺序拼接，不复制第二份模板。
+- 空 list 口径已改为：显式 deny 请求；当前无强门禁，整条 AI fail-closed，不再写「未开放」旧措辞。
+- 窗口文案只承诺告警参考群按滚动天数裁剪；本地历史工单候选维持既有本地召回语义，不宣称受该告警窗口天数约束。
+
+## 二、本地离线验收结果
+
+命令：`.venv/bin/python -m unittest`（Python 3.12 venv）
+
+- 最终验收口径：独立配置套件 51 tests OK、0 skip；组合套件 120 tests OK。本地另跑定向编译与 start.sh 提醒模式 fixture，未重跑保护长套件。
+- 编译：`project_config.py`、`cdp_client.py`、`read_oncall_chat.py`、`startup_diag.py`、`watch_and_run.py`、`ticket_notify.py`、`oncall_ai_summary.py`、`deploy_check.py` `py_compile` 通过；`start.sh` `bash -n` 通过。
+- 守卫用例断言：deny_all / requested 下 `run_doubao` 未被调用、`LarkRunner` 未实例化、`resolve_target` 未执行、analyze 未进入、无 summary 落盘；helper 缺失返回 13 且无 CLI；续写命令保留 `--resume` 且提示词含本轮窗口与告警边界。
+- 保护/未跑套件：`test_startup_entry.py`、`test_ticket_history.py`、`test_ticket_resolve.py`；`test_config_consolidation.py` 为验收代理所有，本轮未改测试本体。
+
+## 二补、运行与配置现状（未重启真实实例）
+
+- 本机 `config.local.json`（gitignore，不进 patch）：12 个原业务键全部保持原值，补齐 18 个可选启动默认键后共 30 键；权限 600，secret 校验保留为 true，身份字段非空。旧凭证文件、备份、`.un~` 与 root 临时文件无残留；迁移写入目标跟随 `GLATA_CONFIG_FILE`，未向项目根默认文件 spill。真实值不写入本 TXT、HTML、测试或报告。
+- `null` 属 legacy：保留既有旧 AI，不触发技能拒绝，也不新增授权或隔离承诺。
+- 未中断、未重启活跃 watch / AI 子进程；配置变更需在正常排空后重启监控才对新进程生效。
+- 飞书部署教程 rev146 已由文档流程单向同步到本地；三张截图与他人指引保留，不反向覆盖飞书。预览脚本经中央 accessor 读取新配置。
+
+## 三补、配置收敛冻结 schema / 默认值 / 消费入口
+
+唯一本机入口：`config.local.json`；`config.example.json` 仅发行占位，运行时不读取。优先级：显式 env > 本机 JSON > 安全默认；env 键存在即标 `env`，空值按空值生效，不静默回落 JSON。状态/缓存/日志/session/CLI OAuth/keychain/profile 不并入业务配置。
+
+业务/身份字段（校验口径见 `project_config.check_config()`）：
+
+| JSON 键 | env | 默认 / 范围 | 消费入口 |
+|---|---|---|---|
+| `lark_cli_bin` | `LARK_CLI_BIN` | 留空；若非空必须是绝对路径 | `get_setting` / CLI 探测 |
+| `chat_id` | `GLATA_CHAT_ID` | 必填，`oc_` 前缀 | `get_setting` |
+| `target_user_name` | `GLATA_TARGET_USER_NAME` | 必填，非空纯文本 | `get_setting` |
+| `target_user_id` | `GLATA_TARGET_USER_ID` | 必填，`ou_` 前缀 | `user_ids()` |
+| `target_user_ids` | `GLATA_TARGET_USER_IDS` | `ou_` 数组；env 逗号分隔 | `user_ids()` |
+| `bot_app_id` | `GLATA_BOT_APP_ID` | 可选，`cli_` 前缀 | `get_bot_credentials()` |
+| `bot_app_secret` | `GLATA_BOT_APP_SECRET` | 成对凭证；600 权限，不回显 | `get_bot_credentials()` |
+| `notify_open_id` | `GLATA_NOTIFY_OPEN_ID` | 允许空；非空须 `ou_` | `get_notify_open_id()` |
+| `notify_chat_id` | `GLATA_NOTIFY_CHAT_ID` | 允许空；非空须 `oc_` | `get_setting` |
+| `alert_reference_chat_id` | `GLATA_ALERT_REFERENCE_CHAT_ID` | 允许空；非空须 `oc_` | `get_setting` |
+| `doubao_cli_bin` | `DOUBAO_CLI_BIN` | 允许空；非空须绝对路径 | `get_doubao_cli_bin()` |
+| `ai_model` | — | 默认 `DeepSeek V4.1 Flash`；CLI `--model` 优先 | `get_ai_model()` |
+| `alert_history_days` | — | 1..30，默认 3；显式空/0/越界/非整数拒绝 | `get_alert_history_days()` |
+| `allowed_skills` | — | `null`=legacy / `[]`=deny_all / 非空=requested | `get_allowed_skills()` / `get_skill_execution_policy()` |
+
+非隐私启动标量统一由 `get_startup_settings()` 返回 `{value, source}`：
+
+| JSON 键 | env | 默认 / 范围 | 消费入口 |
+|---|---|---|---|
+| `watch_interval` | `GLATA_INTERVAL` | 整数 1..3600，默认 2；CLI `--interval` 优先 | `watch_and_run.py` |
+| `browser_mode` | `GLATA_BROWSER_MODE` | `headless` / `headed`，默认 `headless` | 中央 startup settings / CDP 消费 |
+| `inference_health` | `GLATA_INFERENCE_HEALTH` | 布尔，默认 `false` | `startup_diag.py` |
+| `model_health_timeout` | `GLATA_MODEL_HEALTH_TIMEOUT` | 整数 1..600，默认 20 | `startup_diag.py` |
+| `login_wait` | `GLATA_LOGIN_WAIT` | 整数 1..3600，默认 300 | `startup_diag.py` |
+| `dom_wait` | `GLATA_DOM_WAIT` | 整数 1..600，默认 15 | `startup_diag.py` |
+| `cdp_port` | `GLATA_CDP_PORT` | 整数 1024..65535，默认 9222 | `cdp_client.py` |
+| `cdp_profile` | `GLATA_CDP_PROFILE` | 默认 `~/.glata_cdp_profile` | `cdp_client.py` |
+| `chrome_bin` | `GLATA_CHROME_BIN` | 默认本机 Google Chrome 路径 | `cdp_client.py` |
+| `home_url` | `GLATA_HOME_URL` | 必须 `https://`，默认 `https://glata.bytedance.com` | `startup_diag.py` / `cdp_client.py` |
+| `workers` | `GLATA_WORKERS` | 整数 1..16，默认 3；CLI `--workers` 优先 | `watch_and_run.py` |
+| `ai_timeout` | `GLATA_AI_TIMEOUT` | 整数 1..3600，默认 420；CLI `--timeout` 优先 | `watch_and_run.py` |
+| `notify_mode` | `GLATA_NOTIFY_MODE` | `off`/`human`/`all`，默认 `off`；CLI `-at` / `--notify-mode` 优先 | `watch_and_run.py` / `start.sh` |
+| `background` | `GLATA_BG` | 布尔，默认 `false` | `start.sh` |
+| `ocr_img_dir` | `ONCALL_IMG_DIR` | 默认 `/private/tmp/oncall_imgs` | `read_oncall_chat.py` |
+| `ocr_tesseract_bin` | `TESSERACT_BIN` | 默认 `tesseract`，允许命令名或路径 | `read_oncall_chat.py` |
+| `ocr_lang` | `OCR_LANG` | 默认 `eng+chi_sim`，仅小写字母数字与 `+ _ -` | `read_oncall_chat.py` |
+| `ocr_vision_bin` | `VISION_OCR_BIN` | 留空时走项目内置候选路径 | `read_oncall_chat.py` |
+
+冲突与迁移口径：机器人 app_id / secret 必须同来源；跨来源或仅单侧被 env 覆盖时报字段名冲突，不静默改写。`migrate_credentials()` 只并入旧凭证，保留业务键；写入跟随 `GLATA_CONFIG_FILE`，临时文件先 600，回读校验通过后才允许删旧文件。运行时不回落旧凭证文件；预览/诊断只能读 startup 标量、来源标签与策略结果，不通过通用 `load_local` 带入 secret/身份 ID。
+
+来源与入口补充：诊断「配置来源」Check 只输出 `字段=source`，source 为 `env` / `json` / `missing` / `default` / `cli`；`GLATA_CONFIG_FILE` 存在时只标 `config_path=custom-override`，不打印绝对路径。`start.sh` 未显式 `-at` 时，`--diagnose` 与 `--preflight` 都不传 `--notify-mode`，由 `startup_diag.py` 内部 `get_notify_mode()` 解析 env > JSON > 默认；watch 同样不收到显式 `--notify-mode`。只有 `-at` / `-at all` 显式 CLI 参数才传入并标 `cli`。doubao 路径顺序为中央配置（env 兼容覆盖）> PATH `doubao`；下一步指导优先改 `config.local.json` 的 `doubao_cli_bin`，`DOUBAO_CLI_BIN` 仅注明兼容 env。
+
+## 三、能力边界（诚实记录，不夸强限制）
+
+- **legacy 渠道无强限制**：doubao CLI 本地可见权限模式 `ask_always/ask_risky/always_allow`，未见 tool/skill allowlist 或网络只读开关；switch-mcp 服务端仅过滤 quit/exit，写命令没有强制拦截。legacy 保留既有并行 AI，但这不是已验证的隔离或授权保障。
+- **告警 gate 是显式 prefetch 池审计**：只对中央按窗口拉取并通过相关性 gate 的告警池做引用核验；不宣称覆盖模型自由检索、未拉取到的历史或其他渠道来源。
+- **CLI 纯文本/禁工具参数未确认**：本轮活跃 AI 会话曾加锁，`doubao --help` 未读到；未假设存在禁工具参数。
+- **watch 层未重复拦截**：fail-closed 判定在 oncall AI 脚本入口；`watch_and_run` 仅在子进程返回 12 时按失败记录，未在 spawn 前重复读策略。
+
+## 四、产物与补丁适用边界
+
+- 代码已在项目工作区；本轮最终交付物为本地预览 HTML 与本说明：
+  - `prompt_preview.html`
+  - `模型配置告警窗口技能策略-failclosed增量说明.txt`
+- `模型配置告警窗口技能策略-failclosed增量.patch` **仅作工作对照，不是可直接应用的干净增量**：
+  - 本轮开始快照未保留，无法把 `watch_and_run.py` 中本轮模型相关改动（doc / import / main 的 model 默认值与校验）与上一轮未提交的定位、no-session、auth-retry 旧改动干净拆分；当前 patch 的 watch 段混入了这些旧差异。
+  - `startup_diag.py` 本轮模型读取别名与 `check_skill_policy` 预检 delta 尚未进 patch。
+- 未纳进工作区对照的依赖/他属文件：
+  - `alert_history_window.py`（历史窗口代理所有，中央依赖，未改）。
+  - `startup_diag.py`、`test_startup_diag.py`（上一轮未跟踪；本轮仅加策略预检与别名行）。
+  - `generate_prompt_preview.py`（预览代理所有，本轮未改其脚本本体）。
+- `config.local.json` 已 gitignore，不进任何交付物。
+- 保护/未打包文件：`DEPLOY.md`、`read_oncall_chat.py`、`test_lark_auth.py` 及其余保护测试；patch/HTML/TXT 内仅 `oc_/ou_` fixture 占位符，无真实 open_id/chat_id/secret/device_code。
+
+## 五、预览对齐状态（已完成）
+
+- 预览页面已经中央 accessor 读取新配置与策略：`execution_supported` 显示为「强受控渠道不支持」，`ai_execution_allowed` 对应 legacy「沿用旧执行路径」；legacy 不会被显示成「整条 AI 不可执行」。
+- 配置键以冻结名为准：`ai_model`、`alert_history_days`、`allowed_skills`；预览不再使用旧白名单键 `alert_window_days`/`skills`。
+- 预览脚本仅权威读取 `execution_supported` / `ai_execution_allowed`，无 `executable` 旧字段 fallback。

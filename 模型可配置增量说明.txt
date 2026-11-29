@@ -1,0 +1,150 @@
+# 模型可配置增量 + 提示词分块 / 告警窗口接口说明（本轮）
+
+## 一、模型可配置（已落地，离线测试通过）
+
+### 字段与默认
+- 新增配置字段：`ai_model`（`config.example.json` 与 `config.local.json` 均已加入）。
+- 唯一默认来源：`project_config.DEFAULT_AI_MODEL = "DeepSeek V4.1 Flash"`。
+  `oncall_ai_summary.py`、`watch_and_run.py`、`startup_diag.py` 均不再各自硬编码默认。
+- 未新增模型环境变量（基线无 env 覆盖；模型只走 JSON + CLI）。
+
+### 优先级（高 → 低）
+1. CLI `--model` 显式传参（合法非空）；
+2. `config.local.json` 的 `ai_model`；
+3. 内置默认 `DeepSeek V4.1 Flash`。
+
+### 取值与校验（`project_config.get_ai_model()` / `is_valid_model_name()`）
+- 缺字段（老配置）：兼容回落内置默认，不 fail。
+- 字段存在但为空 / 纯空白 / 非字符串（数字、数组、对象、bool、null）：明确 `ValueError`，不静默回退。
+- 模型名合法字符：字母数字与空格 `. / _ - + :`；拒绝 shell 元字符（`; | & $ \` " ' < > () {}` 等）。
+- 目录不可用：由 `startup_diag` 模型阶段判 fail（exit 3），不回退默认。
+- doubao argv 全程 list 传参，不做 shell 命令拼接；CLI 传入非法模型名在解析后即 `ap.error` 退出。
+
+### 同源消费方
+- `oncall_ai_summary.py`：`MODEL = get_ai_model()`；`--model` 默认取该值；调用前校验。
+- `watch_and_run.py`：`--model` 默认 `get_ai_model()`；校验后以 list 透传给 AI 子进程。
+- `startup_diag.py`：`DEFAULT_MODEL` 仅为指向 `project_config.DEFAULT_AI_MODEL` 的兼容别名；
+  目录探测 / 隔离推理探测均用 `get_ai_model()` 解析出的目标模型；非法配置归类模型阶段 fail。
+- `project_config.check_config()` 离线校验 `ai_model` 格式，不联网、不输出个人值。
+
+### 实际测试结果（`.venv/bin/python -m unittest`，离线、无真实推理 / 工单 / 电话 / 网络）
+- `test_ai_model_config`：20 tests OK
+- `test_prompt_builder`：8 tests OK（builder 纯函数，见第三节）
+- `test_startup_diag`：20 tests OK
+- `test_ai_dedup`：17 tests OK
+- `test_workflow` / `test_ticket_resolve` / `test_ticket_notify` / `test_lark_auth` / `test_cdp_browser`：76 tests OK
+- `test_alert_history_window`：21 tests OK（helper 切片，见第四节）
+- 冒烟：`oncall_ai_summary.py --help`、`watch_and_run.py --help` 退出 0；`project_config.py --check --quiet` 退出 0。
+
+### Git 状态与保护改动
+- 本轮模型直接相关：`project_config.py`、`config.example.json`、`README.md`（模型段）、
+  `watch_and_run.py`、`oncall_ai_summary.py`、`test_ai_model_config.py`；
+  `startup_diag.py` 模型别名 / 解析行（该文件为上一轮未跟踪件，整体仍归上一轮）。
+- 严格保留、未改动：`oncall_ai_summary.py` 既有未提交的提示词 / 历史工单召回改动；
+  `watch_and_run.py` 上一轮未提交的定位 / 重试分类改动；`cdp_client.py`、`read_oncall_chat.py`、
+  `start.sh`、`test_lark_auth.py`、`test_startup_entry.py`、`ticket_history.py`、
+  `test_ticket_history.py`、`test_ticket_resolve.py`、`DEPLOY.md`。
+- `config.local.json` 被 gitignore，不纳入 patch；本轮仅在其中新增 `ai_model` 字段，未泄露其他配置。
+- 未执行 git add / commit / push；未真实调用新模型、未跑真实工单、未拨提醒电话。
+
+## 二、待裁决：技能 / 工具执行策略（本轮未私自定稿）
+
+### 只读事实核对
+- 既有 AI 调用当前 argv 含 `--permission-mode always_allow`（`oncall_ai_summary.py`）。
+- doubao CLI 本地可见权限模式为 ask_always / ask_risky / always_allow；未发现 skill/tool
+  allowlist 或网络只读开关。本轮因 CLI 被活跃 AI 会话加锁，未能重读 `doubao --help` 复核禁工具参数。
+- switch-mcp 工具面：`list / lookup / search / reverse / exec / exec-many / disconnect`；
+  服务端仅过滤 `quit`/`exit`，写命令（`system-view`/`undo`/`save` 等）没有强制拦截，
+  只读靠约定与账号权限，不是服务端强门禁。
+- 因此：提示词里的「不得调用工具」只是文字约束，不等于权限隔离；不能宣称 prompt = 强门禁。
+
+### 候选取舍（请裁决其一）
+- **方案 A（fail-closed 整条 AI 渠道）**：仅当 doubao CLI 存在可验证的「纯文本 / 禁工具」参数时，
+  才放开自动化 AI 分析；否则不在本自动化链路里调用 AI，避免 always_allow + 文字伪隔离。
+- **方案 B（能力如实报告模式）**：保留既有 AI，但在配置 / 诊断 / 预览中显式标注
+  `enforced=false`：空清单不等于服务端禁用全部工具；非空清单也无法被强制拦截，
+  只可用于配置 / 预览，执行前必须明确「无法强制清单，不执行」并不放行。
+
+### 配置语义建议（待冻结）
+- `allowed_skills`：`null` = 未配置（legacy）；`[]` = 拒绝全部（不得自动视为全开）；
+  非空 = 申请开放，但在无强门禁时 fail-closed，仅预览 / 配置可用。
+- switch-mcp 允许动作枚举仅：`lookup / search / reverse / display`（`dis` 只读族）；
+  禁止路径 / server / python / vendor 注入；用户可见文案只写用途，不披露内部实现路径。
+- 若裁决前需要保持现状，不得把 always_allow 包装成只读隔离。
+
+## 三、提示词结构化 builder（纯模块，供预览代理对接）
+
+- 模块绝对路径：`/Users/bytedance/glata_watch/prompt_builder.py`
+- 预览代理依赖入口：`build_prompt_sections(...)` 与 `build_prompt(**kwargs)`；
+  `generate_prompt_preview.py`（预览代理所有，未改动）在 `BUILDER_MODULE_PATH` /
+  `BUILDER_FUNCTION` 填：`prompt_builder` / `build_prompt_sections`。
+
+### 函数签名
+```python
+build_prompt_sections(
+    chat_text: str,
+    history_block: str = "",
+    alert_reference_chat_id: str = "",
+    history_days: int = 3,
+    skills: list[dict] | None = None,
+    model: str | None = None,
+    now: datetime | None = None,
+    ticket: dict | None = None,
+) -> list[dict]
+# 出参：[{"id": str, "title": str, "body": str}, ...]，固定顺序：
+#   role_goal / history_alignment / input_synthesis / history_window /
+#   alert_reference / skills / evidence_rules / output_structure
+
+render_sections(sections: list[dict]) -> str
+build_prompt(**kwargs) -> str   # 由同一 sections 拼接，不复制第二份模板
+```
+
+### 入参字段
+- `chat_text`：本单聊天记录原文（已按会话锚点裁剪）。
+- `history_block`：本地历史工单候选分块；缺省为占位说明。
+- `alert_reference_chat_id`：告警参考群 ID；空 / 占位符跳过告警检索。
+- `history_days`：滚动窗口天数，校验 1..30；`now` 缺省取调用时本地时间。
+- `skills`：描述符列表 `{"name", "purpose", "allowed_actions": list[str],
+  "mode": "read_only"|"read_write"}`；空列表语义待第二节裁决冻结。
+- `model`：仅记录本次模型名；`ticket`：`{ticket_no, ...}` 可选。
+
+### 与预览骨架的 id 映射（供对齐，未改预览脚本）
+- `role` ↔ `role_goal`
+- `ticket_input` ↔ `input_synthesis`
+- `alert_window` ↔ `history_window` + `alert_reference`
+- `skills` ↔ `skills`
+- `evidence` ↔ `evidence_rules`
+- `output` ↔ `output_structure`
+- `history_alignment` 为额外段。
+
+### 安全预览生成方式
+- builder 纯函数：不读凭证、不联网、不启动子进程；预览页只渲染 sections 与白名单配置键，
+  不编辑 JSON、不公开。当前 `skills` / `alert_window` 段措辞待第二节策略裁决后再定稿，
+  现有 `test_prompt_builder` 仅校验结构、窗口边界与入参校验。
+
+## 四、告警历史窗口 helper（其他代理切片，中央接线未做）
+
+- helper：`/Users/bytedance/glata_watch/alert_history_window.py`（只读，未改动）
+- 验收说明：`.../agents/s_0007j6EwvjT/artifacts/alert_history_window_验收说明.md`
+- 接口：`build_window / parse_epoch / clip_messages / select_references /
+  build_reference_block / audit_summary`（签名与字段见验收说明第 3 节）。
+
+### 通道核对（本地 `lark-cli im +chat-messages-list --help`，未真实 query）
+- 已支持：`--start`、`--end`（ISO8601）、`--order asc|desc`、`--page-token`、
+  `--page-all`、`--page-limit`、`--page-size`（1-50）。
+- 现状 `read_oncall_chat.fetch_chat_messages` 只下推 `--start`；`--end` 可在中央接线时追加。
+- 中央必须在 AI 之前由 lark runner 显式分页取历史 → 本地裁剪 → 相关性 select →
+  作为 prompt 输入；摘要回传前 `audit_summary` 二次 gate；超窗 body 不得进 prompt 或被引用。
+  不让 CLI 自行做无限 history 检索。
+
+### 待冻结配置
+- 建议键名 `alert_history_days`（默认 3，正整数 1..30；0 语义禁用 / 零长度由中央裁决）。
+- 注意：预览脚本当前白名单键为 `alert_window_days` / `skills`，与建议名
+  `alert_history_days` / `allowed_skills` 不一致，冻结后需统一。
+
+## 五、本轮未做 / 遗留
+- 未把 helper 接入 `oncall_ai_summary` 中央链路；未改 `fetch_chat_messages` 加 `--end`。
+- 未实现技能强门禁；builder 的技能段措辞待策略裁决。
+- 上一轮统一诊断收尾（临时 watcher 残留复核、末次真实入口复验、entry 85/loader 84 差额）冻结未扩范围。
+- 项目根存在 `tmp6vjgbcse` / `tmpnuhs0of6` / `tmpwxvd9de9` 三个临时目录（各含 config.json），
+  未确认归属前未删除；下一轮按严格路径 + 无进程占用复核后再清理。

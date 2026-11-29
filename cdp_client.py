@@ -18,15 +18,29 @@ import sys
 import time
 import urllib.request
 
-CDP_PORT = int(os.environ.get("GLATA_CDP_PORT", "9222"))
-CHROME_BIN = os.environ.get(
-    "GLATA_CHROME_BIN",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-)
-PROFILE_DIR = os.path.expanduser(os.environ.get("GLATA_CDP_PROFILE", "~/.glata_cdp_profile"))
-DETAIL_URL = "https://glata.bytedance.com/ens/engineer/serviceTicket/detail/%s"
+import project_config
+
+CDP_PORT = project_config.get_cdp_port()
+CHROME_BIN = project_config.get_chrome_bin()
+PROFILE_DIR = os.path.expanduser(project_config.get_cdp_profile())
 
 BASE = "http://127.0.0.1:%d" % CDP_PORT
+DETAIL_URL = "https://glata.bytedance.com/ens/engineer/serviceTicket/detail/%s"
+
+
+class GlataLoginRequired(RuntimeError):
+    """工单页跳回扫码登录：专用浏览器的网页登录态失效（授权失败）。
+
+    属可重试故障：登录恢复前不能当成「工单确无值班号会话」跳过。
+    """
+
+
+class GlataPageUnavailable(RuntimeError):
+    """浏览器/标签页/导航不可用或页面空白（加载失败）。属可重试故障。"""
+
+
+class GlataFieldsNotReady(RuntimeError):
+    """页面已加载但权威字段未就绪或无法解析（解析/渲染失败）。属可重试故障。"""
 
 
 def _gj(path, timeout=5):
@@ -228,9 +242,29 @@ SESSION_END_PATS = [
     r"会话结束时间\s*\n?\s*(\d{4}-\d{2}-\d{2})\s*\n?\s*(\d{2}:\d{2}:\d{2})",
 ]
 CLOSURE_PATS = [
-    r"Closure Type\s*\n\s*([A-Za-z][A-Za-z \-]{0,20})",
-    r"关闭类型\s*\n\s*([^\n]{1,20})",
+    # 取值只在同行或紧接的下一行；不跨空行，避免把后面的 Form Type 等字段名误抓成关闭类型
+    r"Closure Type[ \t]*[:：]?[ \t]*([A-Za-z][A-Za-z \-]{0,20})",
+    r"Closure Type[ \t]*\n[ \t]*([A-Za-z][A-Za-z \-]{0,20})",
+    r"关闭类型[ \t]*[:：]?[ \t]*([^\n]{1,20})",
 ]
+# 关闭类型取值若撞上这些字段名/类型词，视为空标签，不认定为已关闭
+_CLOSURE_BAD_WORDS = (
+    "form type", "requester", "transfer", "helpdesk", "closure", "session",
+    "service ticket", "request", "alert", "chat", "type",
+    "表单", "报告人", "转人工", "会话", "关闭", "值班号", "工单", "类型",
+)
+
+
+def _clean_closure(value):
+    if not value:
+        return None
+    v = value.strip()
+    if not v:
+        return None
+    low = v.lower()
+    if low in _CLOSURE_BAD_WORDS or any(low.startswith(w) for w in _CLOSURE_BAD_WORDS):
+        return None
+    return v
 REQUESTER_PATS = [
     r"Requester\s*\n\s*([^\n]{1,60})",
     r"报告人\s*\n\s*([^\n]{1,60})",
@@ -262,8 +296,8 @@ def parse_fields(text):
     out["session_end_time"] = ("%s %s" % se) if se else None
 
     # 工单是否已结束：结束后值班号群会被关闭，再拉聊天记录必然 230002
-    ct = _first(CLOSURE_PATS, text)
-    out["closure_type"] = ct.strip() if ct else None
+    ct = _clean_closure(_first(CLOSURE_PATS, text))
+    out["closure_type"] = ct
     out["closed"] = bool(out["closure_type"] or out["session_end_time"])
 
     m = re.search(r"(IT-\d{6,})", text)
@@ -285,9 +319,16 @@ def parse_fields(text):
 
 
 def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
-    """打开工单详情页并抽取字段。返回 dict；失败抛 RuntimeError。"""
+    """打开工单详情页并抽取字段。返回 dict；失败抛对应分类异常。
+
+    故障分类（均属可重试，不能当成「工单确无值班号会话」跳过）：
+      - GlataLoginRequired   工单页跳回扫码登录（网页授权失效），需本人重新登录；
+      - GlataPageUnavailable 浏览器/标签/导航不可用或页面空白（加载失败）；
+      - GlataFieldsNotReady  页面已加载但权威字段未就绪/无法解析（解析失败）。
+    no_session 只来自页面经确认的明确标记，不由关闭/结束状态自行推导。
+    """
     if not ensure_chrome():
-        raise RuntimeError("调试浏览器未启动，且自动拉起失败（检查 Chrome 路径/端口 %d）" % CDP_PORT)
+        raise GlataPageUnavailable("调试浏览器未启动，且自动拉起失败（检查 Chrome 路径/端口 %d）" % CDP_PORT)
 
     page = _pick_page()
     if not page:
@@ -295,7 +336,7 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
         _open_page(DETAIL_URL % str(ticket_no))
         page = _pick_page()
     if not page:
-        raise RuntimeError("调试浏览器里没有可用页面，自动新建 tab 也失败")
+        raise GlataPageUnavailable("调试浏览器里没有可用页面，自动新建 tab 也失败")
 
     conn = _Conn(page["webSocketDebuggerUrl"])
     try:
@@ -314,7 +355,7 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
             if f.get("_login_page") and not f.get("chat_id"):
                 login_hits += 1
                 if login_hits >= 3:
-                    raise RuntimeError(login_help())
+                    raise GlataLoginRequired(login_help())
                 continue
             login_hits = 0
             # 告警工单（Form Type=Alert）没有值班号群，等 chat_id 只会白等 30 秒
@@ -334,12 +375,30 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
                     sys.stderr.write("[ticket] %s chat_id=%s transfer=%s\n"
                                      % (ticket_no, f["chat_id"], f["transfer_time"]))
                 return f
+            # 仅接受页面经确认的明确无会话标记；该字段不由 parse_fields 自行推导。
+            # 关闭/结束但无会话号、或字段不全，都落到下面的 FieldsNotReady 重试。
+            if f.get("explicit_no_session"):
+                f["ticket_no"] = str(ticket_no)
+                f["url"] = target
+                f["no_session"] = True
+                f.pop("_login_page", None)
+                if verbose:
+                    sys.stderr.write("[ticket] %s 页面明确标记无活跃值班号会话\n" % ticket_no)
+                return f
 
         f = parse_fields(text)
         if f.get("_login_page"):
-            raise RuntimeError(login_help())
-        raise RuntimeError("页面字段未就绪（%ss 超时，页面长度 %d）：%s"
-                           % (timeout, len(text), target))
+            raise GlataLoginRequired(login_help())
+        if f.get("explicit_no_session"):
+            f["ticket_no"] = str(ticket_no)
+            f["url"] = target
+            f["no_session"] = True
+            f.pop("_login_page", None)
+            return f
+        if not text.strip():
+            raise GlataPageUnavailable("页面空白（%ss 超时，导航未完成）：%s" % (timeout, target))
+        raise GlataFieldsNotReady("页面字段未就绪（%ss 超时，页面长度 %d）：%s"
+                                  % (timeout, len(text), target))
     finally:
         conn.close()
 
@@ -359,10 +418,10 @@ def main(argv=None):
             if not ensure_chrome(mode=mode):
                 raise RuntimeError("专用浏览器启动失败：检查 Chrome 路径、端口、profile 是否被占用；未删除任何登录数据")
             if mode == "headed" and not _pages():
-                if not _open_page(os.environ.get("GLATA_HOME_URL", "https://glata.bytedance.com")):
+                if not _open_page(project_config.get_home_url()):
                     raise RuntimeError("浏览器已在线但登录标签创建失败")
             elif mode == "headed" and not was_alive:
-                _open_page(os.environ.get("GLATA_HOME_URL", "https://glata.bytedance.com"))
+                _open_page(project_config.get_home_url())
             if mode == "headless":
                 if was_alive:
                     current = running_browser_mode()

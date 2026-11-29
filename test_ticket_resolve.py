@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""工单页 chat_id 定位分类离线回归。
+
+覆盖：
+  - 授权失效 / 加载失败 / 字段未就绪 三类故障都必须按失败重试，不得跳过；
+  - 只有页面经确认的明确无会话标记（或告警）才可忽略，关闭/结束状态不自行推导无会话；
+  - cdp_client.read_ticket 的故障分类与无会话返回。
+
+不访问真实浏览器、不读取真实 profile 或凭证、不发送飞书消息。
+"""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch, Mock
+
+import cdp_client as cdp
+import read_oncall_chat as core
+import watch_and_run as watch
+from test_ticket_notify import card
+
+
+class _FakeConn:
+    """按脚本依次返回页面文本，不连接真实 CDP 浏览器。"""
+
+    def __init__(self, texts):
+        self._texts = list(texts)
+        self.closed = False
+
+    def call(self, method, params=None):
+        return {}
+
+    def ev(self, expr):
+        if self._texts:
+            self._last = self._texts.pop(0)
+        return getattr(self, "_last", "")
+
+    def close(self):
+        self.closed = True
+
+
+SUCCESS_BODY = ("值班号会话编号\noc_" + "a" * 32 +
+                "\n转人工时间\n2026-11-24 11:00:00\n表单类型\nRequest")
+CLOSED_BODY = ("Closure Type\nResolved\nconversation ended at\n"
+               "2026-11-24 10:30:00\n表单类型\nRequest")
+PARTIAL_BODY = "工单标题\n某个待处理问题\n表单类型\nRequest"
+LOGIN_BODY = "Log In With QR Code\nScan this QR code with the Doubao/Feishu mobile app"
+# 负向样本：关闭标签为空，下一行是 Form Type，不得被抓成 closure_type/closed
+EMPTY_LABEL_BODY = "Closure Type\n\nForm Type\nService Ticket"
+# 负向样本：开放排队单，无会话号、无结束时间
+OPEN_QUEUE_BODY = "Form Type\nRequest\nRequester\nrequester-name\n工单标题\n排队中"
+# 负向样本：旧会话结束时间仍在，但已有新一轮转人工和会话号，不得按无会话跳过
+OLD_END_NEW_TRANSFER_BODY = ("conversation ended at\n2026-11-24 09:00:00\n"
+                             "值班号会话编号\noc_" + "d" * 32 +
+                             "\n转人工时间\n2026-11-24 11:00:00\n表单类型\nRequest")
+
+
+class TicketInfoClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="glata-resolve-test-")
+        core._ticket_cache = {}
+        core._recent_ticket_failure.clear()
+        self.save_patch = patch.object(core, "_save_ticket_cache")
+        self.save_patch.start()
+        self.log_patch = patch.object(core, "log")
+        self.log_patch.start()
+
+    def tearDown(self):
+        self.save_patch.stop()
+        self.log_patch.stop()
+        core._ticket_cache = None
+        core._recent_ticket_failure.clear()
+        self.tmp.cleanup()
+
+    def _meta(self, **over):
+        meta = {"chat_id": None, "transfer_time": None, "session_end_time": None,
+                "closure_type": None, "closed": False, "form_type": "Request"}
+        meta.update(over)
+        return meta
+
+    def test_login_failure_is_retryable_not_skipped(self):
+        with patch.object(cdp, "read_ticket",
+                          side_effect=cdp.GlataLoginRequired("login help")):
+            self.assertIsNone(core.ticket_info("52269457"))
+        failure = core.ticket_failure("52269457")
+        self.assertEqual(failure["reason"], core.TICKET_FAIL_LOGIN)
+        self.assertNotIn("52269457", core._ticket_cache)
+
+    def test_load_failure_is_retryable(self):
+        with patch.object(cdp, "read_ticket",
+                          side_effect=cdp.GlataPageUnavailable("no page")):
+            self.assertIsNone(core.ticket_info("52285442"))
+        self.assertEqual(core.ticket_failure("52285442")["reason"],
+                         core.TICKET_FAIL_LOAD)
+
+    def test_parse_failure_is_retryable(self):
+        with patch.object(cdp, "read_ticket",
+                          side_effect=cdp.GlataFieldsNotReady("fields missing")):
+            self.assertIsNone(core.ticket_info("52285388"))
+        self.assertEqual(core.ticket_failure("52285388")["reason"],
+                         core.TICKET_FAIL_PARSE)
+
+    def test_closed_meta_without_chat_id_is_not_no_session(self):
+        # 关闭/结束但无会话号、又无明确标记：不能替代无会话结论，按解析未就绪重试
+        meta = self._meta(closed=True, closure_type="Resolved",
+                          session_end_time="2026-11-24 10:30:00")
+        with patch.object(cdp, "read_ticket", return_value=meta):
+            self.assertIsNone(core.ticket_info("52181547"))
+        self.assertEqual(core.ticket_failure("52181547")["reason"],
+                         core.TICKET_FAIL_PARSE)
+        self.assertNotIn("52181547", core._ticket_cache)
+
+    def test_explicit_no_session_marker_is_skipped(self):
+        meta = self._meta(explicit_no_session=True)
+        with patch.object(cdp, "read_ticket", return_value=meta):
+            result = core.ticket_info("52181547")
+        self.assertIsNotNone(result)
+        self.assertTrue(result["no_session"])
+        self.assertIsNone(result["chat_id"])
+        self.assertIsNone(core.ticket_failure("52181547"))
+        self.assertIn("52181547", core._ticket_cache)
+
+    def test_alert_meta_is_skipped(self):
+        meta = self._meta(form_type="Alert")
+        with patch.object(cdp, "read_ticket", return_value=meta):
+            result = core.ticket_info("52169626")
+        self.assertTrue(result["alert_only"])
+        self.assertIsNone(core.ticket_failure("52169626"))
+
+    def test_success_meta_keeps_chat_id_and_clears_failure(self):
+        core._recent_ticket_failure["52171547"] = {"reason": core.TICKET_FAIL_PARSE,
+                                                   "detail": "stale"}
+        meta = self._meta(chat_id="oc_" + "b" * 32,
+                          transfer_time="2026-11-24 11:00:00")
+        with patch.object(cdp, "read_ticket", return_value=meta):
+            result = core.ticket_info("52171547")
+        self.assertEqual(result["chat_id"], "oc_" + "b" * 32)
+        self.assertIsNone(core.ticket_failure("52171547"))
+
+    def test_loaded_page_without_session_and_not_closed_is_parse_failure(self):
+        meta = self._meta()  # 已加载，但无会话编号也无结束状态
+        with patch.object(cdp, "read_ticket", return_value=meta):
+            self.assertIsNone(core.ticket_info("52245392"))
+        self.assertEqual(core.ticket_failure("52245392")["reason"],
+                         core.TICKET_FAIL_PARSE)
+
+
+class WatchResolveTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="glata-watch-test-")
+        core._ticket_cache = {}
+        core._recent_ticket_failure.clear()
+        patches = [patch.object(watch, "save_state"), patch.object(watch, "log"),
+                   patch.object(watch.core, "log")]
+        for p in patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patches])
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run(self, locate_return, state=None, jobs=None):
+        state = state or {"seen": [], "pending": {}, "tasks": {}}
+        jobs = jobs or {}
+        with patch.object(watch, "fetch_cards", return_value=[card(1)]), \
+             patch.object(watch, "locate_group", side_effect=lambda *a: locate_return), \
+             patch.object(watch, "start_ai_job", return_value={"log_path": "x"}) as ai:
+            watch.process_new(Mock(), None, SimpleNamespace(workers=3), state, jobs)
+        # 测试多轮连续重试：回拨下次重试时间，模拟已到重试点
+        for v in state["pending"].values():
+            v["next_retry"] = 0
+        return state, ai
+
+    def _login_info(self, ticket="52269457"):
+        return {"ticket_no": ticket, "ticket_fail_reason": core.TICKET_FAIL_LOGIN}
+
+    def test_login_failure_goes_to_pending_retry_not_seen(self):
+        state, ai = self._run((None, None, self._login_info(), "ticket_page_failed"))
+        entry = state["pending"][card(1)["message_id"]]
+        self.assertNotIn(card(1)["message_id"], state["seen"])
+        # 登录失败不计入定位预算：retry 不增长，单独 auth_retry 计数
+        self.assertEqual(entry["retry"], 0)
+        self.assertEqual(entry["auth_retry"], 1)
+        self.assertEqual(entry["fail_reason"], core.TICKET_FAIL_LOGIN)
+        ai.assert_not_called()
+
+    def test_login_failure_above_budget_cap_stays_pending(self):
+        mid = card(1)["message_id"]
+        state = {"seen": [], "tasks": {},
+                 "pending": {mid: {"retry": watch.RETRY_MAX, "at": "2026-11-24 11:31",
+                                   "next_retry": 0, "fail_reason": core.TICKET_FAIL_LOGIN}}}
+        state, ai = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
+        # 即使旧 retry 已达上限，登录失败也不 giveup、不入 seen
+        self.assertNotIn(mid, state["seen"])
+        self.assertEqual(state["pending"][mid]["retry"], watch.RETRY_MAX)
+        self.assertEqual(state["pending"][mid]["auth_retry"], 1)
+        ai.assert_not_called()
+
+    def test_login_failure_many_rounds_never_giveup(self):
+        state = {"seen": [], "pending": {}, "tasks": {}}
+        for _ in range(watch.RETRY_MAX + 3):
+            state, ai = self._run(
+                (None, None, self._login_info(), "ticket_page_failed"), state)
+        mid = card(1)["message_id"]
+        self.assertNotIn(mid, state["seen"])
+        self.assertEqual(state["pending"][mid]["auth_retry"], watch.RETRY_MAX + 3)
+        self.assertEqual(state["pending"][mid]["retry"], 0)
+        ai.assert_not_called()
+
+    def test_recovery_after_login_failure_resumes_and_starts_ai(self):
+        state = {"seen": [], "pending": {}, "tasks": {}}
+        state, _ = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
+        mid = card(1)["message_id"]
+        self.assertEqual(state["pending"][mid]["auth_retry"], 1)
+        success_info = {"ticket_no": "52269457", "transfer_time": "2026-11-24 11:35:00"}
+        state, ai = self._run(
+            ({"chat_id": "oc_" + "c" * 32}, None, success_info, "ticket_page"), state)
+        self.assertNotIn(mid, state["seen"])
+        # 成功后转入后台分析：pending 条目变为 running 态，不再停留为登录失败
+        self.assertEqual(state["pending"][mid]["state"], "running")
+        self.assertNotIn("auth_retry", state["pending"][mid])
+        ai.assert_called_once()
+
+    def test_parse_failure_still_consumes_budget_and_giveups(self):
+        state = {"seen": [], "pending": {}, "tasks": {}}
+        info = {"ticket_no": "52245392", "ticket_fail_reason": core.TICKET_FAIL_PARSE}
+        for _ in range(watch.RETRY_MAX):
+            state, ai = self._run((None, None, info, "ticket_page_failed"), state)
+        mid = card(1)["message_id"]
+        self.assertIn(mid, state["seen"])
+        self.assertEqual(state["pending"], {})
+        ai.assert_not_called()
+
+    def test_login_then_parse_transition_drops_auth_counter(self):
+        state = {"seen": [], "pending": {}, "tasks": {}}
+        state, _ = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
+        mid = card(1)["message_id"]
+        info = {"ticket_no": "52269457", "ticket_fail_reason": core.TICKET_FAIL_PARSE}
+        state, _ = self._run((None, None, info, "ticket_page_failed"), state)
+        entry = state["pending"][mid]
+        self.assertEqual(entry["retry"], 1)
+        self.assertNotIn("auth_retry", entry)
+        self.assertEqual(entry["fail_reason"], core.TICKET_FAIL_PARSE)
+
+    def test_explicit_no_session_is_marked_seen_without_retry(self):
+        info = {"ticket_no": "52181547", "explicit_no_session": True}
+        state, ai = self._run((None, None, info, "resolved_no_session"))
+        self.assertIn(card(1)["message_id"], state["seen"])
+        self.assertEqual(state["pending"], {})
+        ai.assert_not_called()
+
+    def test_alert_ticket_is_marked_seen_without_retry(self):
+        info = {"ticket_no": "52169626", "alert_only": True}
+        state, ai = self._run((None, None, info, "alert_ticket"))
+        self.assertIn(card(1)["message_id"], state["seen"])
+        self.assertEqual(state["pending"], {})
+        ai.assert_not_called()
+
+    def test_locate_group_attaches_login_reason_on_failure(self):
+        core._recent_ticket_failure["52269457"] = {"reason": core.TICKET_FAIL_LOGIN,
+                                                   "detail": "login help"}
+        with patch.object(core, "ticket_info", return_value=None):
+            group, _, info, reason = watch.locate_group(Mock(), card(1, ticket="52269457"), None)
+        self.assertIsNone(group)
+        self.assertEqual(reason, "ticket_page_failed")
+        self.assertEqual(info["ticket_fail_reason"], core.TICKET_FAIL_LOGIN)
+
+
+class ReadTicketClassificationTests(unittest.TestCase):
+    def _read(self, texts, timeout=1.0, poll=0.01):
+        with patch.object(cdp, "ensure_chrome", return_value=True), \
+             patch.object(cdp, "_pick_page", return_value={"webSocketDebuggerUrl": "ws://x"}), \
+             patch.object(cdp, "_open_page"), \
+             patch.object(cdp.time, "sleep"), \
+             patch.object(cdp, "_Conn", lambda ws: _FakeConn(texts)):
+            return cdp.read_ticket("52269457", timeout=timeout, poll=poll)
+
+    def test_login_page_raises_login_required(self):
+        with self.assertRaises(cdp.GlataLoginRequired):
+            self._read([LOGIN_BODY] * 5)
+
+    def test_closed_page_without_chat_id_is_fields_not_ready(self):
+        # 关闭但无会话号、无明确标记：不能判无会话，按字段未就绪重试
+        with self.assertRaises(cdp.GlataFieldsNotReady):
+            self._read([CLOSED_BODY], timeout=0.05, poll=0.01)
+
+    def test_empty_closure_label_not_parsed_as_closed(self):
+        f = cdp.parse_fields(EMPTY_LABEL_BODY)
+        self.assertIsNone(f["closure_type"])
+        self.assertFalse(f["closed"])
+        self.assertEqual(f["form_type"], "Service Ticket")
+
+    def test_open_queue_without_session_is_fields_not_ready(self):
+        with self.assertRaises(cdp.GlataFieldsNotReady):
+            self._read([OPEN_QUEUE_BODY], timeout=0.05, poll=0.01)
+
+    def test_old_end_with_new_transfer_keeps_chat_id(self):
+        meta = self._read([OLD_END_NEW_TRANSFER_BODY])
+        self.assertEqual(meta["chat_id"], "oc_" + "d" * 32)
+        self.assertEqual(meta["transfer_time"], "2026-11-24 11:00:00")
+        self.assertNotIn("no_session", meta)
+
+    def test_empty_body_timeout_is_load_failure(self):
+        with self.assertRaises(cdp.GlataPageUnavailable):
+            self._read([""], timeout=0.05, poll=0.01)
+
+    def test_partial_body_timeout_is_parse_failure(self):
+        with self.assertRaises(cdp.GlataFieldsNotReady):
+            self._read([PARTIAL_BODY], timeout=0.05, poll=0.01)
+
+    def test_success_body_returns_chat_id(self):
+        meta = self._read([SUCCESS_BODY])
+        self.assertEqual(meta["chat_id"], "oc_" + "a" * 32)
+        self.assertEqual(meta["transfer_time"], "2026-11-24 11:00:00")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

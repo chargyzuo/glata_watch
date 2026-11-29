@@ -1,0 +1,935 @@
+diff --git a/start.sh b/start.sh
+index 5e0607d..0751d88 100755
+--- a/start.sh
++++ b/start.sh
+@@ -1,32 +1,40 @@
+ #!/bin/bash
+ # 一键启动：调试浏览器（CDP）+ 工单监控
+ # 用法: bash start.sh | bash start.sh -at | bash start.sh -at all
++#       bash start.sh --diagnose   只读完整诊断（不启动监控、不干预活跃实例/浏览器）
+ set -u
+ cd "$(dirname "$0")"
+ 
+ AT_MODE="off"
+ WATCH_ARGS=(--notify-mode off)
+-case "$#" in
+-    0) ;;
+-    1)
+-        case "$1" in
+-            -at) AT_MODE="human"; WATCH_ARGS=(--notify-mode human) ;;
+-            -h|--help)
+-                printf '%s\n' '用法：bash start.sh          原有人工工单自动分析，不提醒' \
+-                    '      bash start.sh -at      @本人的人工工单：机器人 @ + 电话加急' \
+-                    '      bash start.sh -at all  @本人的所有工单（含告警）：机器人 @ + 电话加急' \
+-                    '浏览器默认后台无窗口；首次/重新登录：GLATA_BROWSER_MODE=headed bash start.sh'
+-                exit 0 ;;
+-            *) printf '[错误] 不支持的参数：%s；用 bash start.sh --help 查看用法\n' "$1"; exit 2 ;;
+-        esac ;;
+-    2)
+-        if [ "$1" = "-at" ] && [ "$2" = "all" ]; then
+-            AT_MODE="all"; WATCH_ARGS=(--notify-mode all)
+-        else
+-            printf '%s\n' '[错误] 仅支持 -at 或 -at all，参数未生效'; exit 2
+-        fi ;;
+-    *) printf '%s\n' '[错误] 参数过多，仅支持 -at 或 -at all'; exit 2 ;;
+-esac
++DIAGNOSE=0
++PREV=""
++for arg in "$@"; do
++    case "$arg" in
++        --diagnose) DIAGNOSE=1 ;;
++        -at) AT_MODE="human"; WATCH_ARGS=(--notify-mode human); PREV="-at" ;;
++        all)
++            if [ "${PREV:-}" = "-at" ]; then
++                AT_MODE="all"; WATCH_ARGS=(--notify-mode all)
++            else
++                printf '[错误] 孤立参数 all；用法：-at all\n'; exit 2
++            fi
++            PREV="" ;;
++        -h|--help)
++            printf '%s\n' '用法：bash start.sh          原有人工工单自动分析，不提醒' \
++                '      bash start.sh -at      @本人的人工工单：机器人 @ + 电话加急' \
++                '      bash start.sh -at all  @本人的所有工单（含告警）：机器人 @ + 电话加急' \
++                '      bash start.sh --diagnose  只读完整诊断，不启动监控、不干预活跃实例' \
++                '浏览器默认后台无窗口；登录恢复由诊断在交互终端同 profile 起 headed 处理'
++            exit 0 ;;
++        *) printf '[错误] 不支持的参数：%s；用 bash start.sh --help 查看用法\n' "$arg"; exit 2 ;;
++    esac
++done
++
++# 只读诊断：已有 monitor/活跃 AI 也不短路、不中断；不启动监控、不切换浏览器模式。
++if [ "${DIAGNOSE}" = "1" ]; then
++    exec python3 startup_diag.py --diagnose --notify-mode "${AT_MODE}"
++fi
+ 
+ # 提醒模式先检查本机配置；错误时不拉浏览器、不起监控。
+ if [ "${AT_MODE}" != "off" ]; then
+@@ -44,9 +52,6 @@ mkdir -p logs
+ # 0. 配置只存在本机忽略文件；统一校验避免缺配置静默空转。
+ python3 project_config.py --check --quiet || exit 4
+ 
+-# 授权失败时在本人终端显示原因、链接、二维码；成功复检后才启动。
+-python3 deploy_check.py --preflight --auth-on-failure || exit 4
+-
+ # 1. 已经在跑就不重复启；PID 必须确实属于本监控，不能只检查进程存活。
+ if [ -f "$PID_FILE" ] && ps -p "$(cat "$PID_FILE")" >/dev/null 2>&1; then
+     CMD="$(ps -p "$(cat "$PID_FILE")" -o command= 2>/dev/null || true)"
+@@ -69,11 +74,16 @@ if [ -f "$PID_FILE" ] && ps -p "$(cat "$PID_FILE")" >/dev/null 2>&1; then
+     fi
+ fi
+ 
+-# 2. 专用浏览器的启动/复用逻辑与读工单阶段统一，默认 headless 不弹窗。
++# 2. 统一启动诊断：配置/依赖/本人身份/模型目录/浏览器会话 DOM/提醒前置/进程冲突。
++#    交互终端身份失败走既有 CLI 授权；浏览器会话失效同 profile 起 headed 有界等待回跳，
++#    成功后回 headless 复检；任一硬项失败都不启动监控。
++python3 startup_diag.py --preflight --auth-on-failure --recover-on-login --notify-mode "${AT_MODE}" || exit 4
++
++# 3. 专用浏览器的启动/复用逻辑与读工单阶段统一，默认 headless 不弹窗。
+ # 只检测在线状态，不因缺少 Glata tab 就在每次启动时打开网页。
+ python3 cdp_client.py --ensure-browser || exit 4
+ 
+-# 3. 监控主流程
++# 4. 监控主流程
+ nohup python3 watch_and_run.py --interval "${GLATA_INTERVAL:-2}" "${WATCH_ARGS[@]}" >> "logs/console-$(date +%F).log" 2>&1 &
+ echo $! > "$PID_FILE"
+ sleep 1
+@@ -87,7 +97,7 @@ if ps -p "$(cat "$PID_FILE")" >/dev/null 2>&1; then
+         echo "  （GLATA_BG=1 纯后台模式，不进入控制台）"
+         exit 0
+     fi
+-    # 4. 前台实时控制台：只打关键事件，Ctrl+C 只退出控制台，监控继续
++    # 5. 前台实时控制台：只打关键事件，Ctrl+C 只退出控制台，监控继续
+     exec python3 console.py
+ else
+     echo "[错误] 监控启动失败，查看 logs/console-$(date +%F).log"
+diff --git a/test_lark_auth.py b/test_lark_auth.py
+index 37ad535..c5a46d1 100644
+--- a/test_lark_auth.py
++++ b/test_lark_auth.py
+@@ -278,6 +278,11 @@ else:
+             (root/'authorized').unlink()
+             (root/'cdp_client.py').write_text('print("fixture browser ready")\n')
+             (root/'watch_and_run.py').write_text('import time; time.sleep(30)\n')
++            # 新统一预检模块在沙盒内委托既有 deploy_check 完成本人授权恢复（真实环境由 startup_diag.py 分层诊断）。
++            (root/'startup_diag.py').write_text(
++                'import sys, deploy_check\n'
++                'sys.argv = ["deploy_check.py"] + [a for a in sys.argv[1:] if a in ("--preflight", "--auth-on-failure")]\n'
++                'sys.exit(deploy_check.main())\n')
+             wrapper = root/'bin'/'python3'
+             wrapper.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' "$@"\n'); wrapper.chmod(0o755)
+             env['GLATA_BG'] = '1'
+diff --git a/startup_diag.py b/startup_diag.py
+new file mode 100644
+index 0000000..4578892
+--- /dev/null
++++ b/startup_diag.py
+@@ -0,0 +1,571 @@
++"""启动前统一诊断：配置 / 依赖 / 本人身份 / doubao 模型 / 浏览器会话 DOM / 提醒前置 / 进程冲突。
++
++设计原则：
++- 只读优先：默认不发推理提示词、不 resume 会话、不写默认模型或身份、不改 420s 超时。
++- 浏览器会话以真实 DOM 正文标记判定，不按 URL 是否含 login、也不按静态二维码定性。
++- 已有健康 monitor 时普通入口明确「已运行/不重复启动」；`--diagnose` 才在运行期间
++  做只读完整诊断，不停监控、不杀活跃 AI、不切换浏览器模式。
++- 失败只给查证原因与可执行下一步；不自动改 ID、不升权限、不换身份、不删 state。
++
++退出码：
++    0  就绪 / 已在运行不重复启动
++    1  本机配置或缺硬依赖（python / websocket / lark-cli 路径 / Chrome）
++    2  本人 OAuth 身份或 Glata 会话可读失败（需本人 CLI 授权）
++    3  doubao 登录或目标模型不可用（有界探测；未放大超时、未改默认模型）
++    4  专用浏览器/CDP/profile 失效或会话 DOM 未登录
++    5  提醒前置条件缺失（human / all）
++    6  进程 / 端口 / profile 归属或模式冲突，拒绝自动切模式
++    7  headed 人工登录有界等待超时；窗口保留，未启动 monitor
++"""
++import argparse
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++
++import cdp_client
++import project_config
++
++ROOT = os.path.dirname(os.path.abspath(__file__))
++ONCALL_DIR = os.path.join(ROOT, "oncall_chats")
++
++EXIT_OK = 0
++EXIT_CONFIG = 1
++EXIT_LARK = 2
++EXIT_MODEL = 3
++EXIT_BROWSER = 4
++EXIT_NOTIFY = 5
++EXIT_CONFLICT = 6
++EXIT_RECOVERY_TIMEOUT = 7
++
++# 推理健康探测默认关闭：避免真实提示词污染默认项目会话。
++# 仅当显式 GLATA_INFERENCE_HEALTH=1 时，用临时隔离目录做一次有界调用。
++INFERENCE_HEALTH = os.environ.get("GLATA_INFERENCE_HEALTH", "0") not in ("0", "", "false")
++MODEL_HEALTH_TIMEOUT = int(os.environ.get("GLATA_MODEL_HEALTH_TIMEOUT", "20"))
++LOGIN_WAIT = int(os.environ.get("GLATA_LOGIN_WAIT", "300"))
++
++LOGIN_MARKERS = ("Log In With QR Code", "扫码登录", "Scan this QR code")
++RECEPTION_MARKERS = ("Service Desk", "All Tickets", "AI Insights")
++
++DEFAULT_MODEL = "DeepSeek V4.1 Flash"
++
++
++class Check(object):
++    """单项诊断结果。status: ok / warn / fail / skip / unknown。"""
++
++    def __init__(self, name, status, detail="", exit_code=EXIT_OK, next_step=""):
++        self.name = name
++        self.status = status
++        self.detail = detail
++        self.exit_code = exit_code
++        self.next_step = next_step
++
++    def as_dict(self):
++        return {"name": self.name, "status": self.status, "detail": self.detail,
++                "exit_code": self.exit_code, "next_step": self.next_step}
++
++
++def _run(cmd, timeout=20, env=None):
++    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
++
++
++# ---------- 1. 本机配置 ----------
++
++def check_config():
++    try:
++        project_config.check_config()
++        return Check("本机配置", "ok", "格式通过；未输出个人值")
++    except ValueError as exc:
++        return Check("本机配置", "fail", str(exc), EXIT_CONFIG,
++                     "修正 config.local.json 对应字段后重跑 python3 project_config.py --check；"
++                     "不要填他人会话或替换占位值。")
++
++
++# ---------- 2. 关键依赖与 CLI 路径 ----------
++
++def check_deps():
++    problems = []
++
++    if sys.version_info < (3, 9):
++        problems.append("python3 版本 %s，需要 >= 3.9" % sys.version.split()[0])
++
++    try:
++        import websocket  # noqa: F401
++    except Exception:
++        problems.append("缺少 websocket-client")
++
++    doubao = shutil.which("doubao") or os.environ.get("DOUBAO_CLI_BIN", "")
++    if not doubao or not os.path.isfile(os.path.expanduser(doubao)):
++        problems.append("doubao cli 不在 PATH，可设置 DOUBAO_CLI_BIN 指向可执行文件")
++
++    if not os.path.isfile(cdp_client.CHROME_BIN):
++        problems.append("Google Chrome 未找到：%s" % cdp_client.CHROME_BIN)
++
++    try:
++        import read_oncall_chat as core
++        clis = core.find_lark_clis()
++        if not clis:
++            problems.append("未找到可执行的独立 lark-cli；请安装后在 config.local.json 固定 lark_cli_bin")
++    except RuntimeError as exc:
++        problems.append(str(exc))
++    except Exception as exc:  # 配置/解析异常归到依赖层
++        problems.append("lark-cli 探测异常：%s" % exc)
++
++    optional = []
++    swiftc = shutil.which("swiftc")
++    if not swiftc:
++        optional.append("swiftc 未安装（OCR 可选，需 Xcode CLT）")
++    vision = os.path.join(ROOT, "bin", "vision_ocr")
++    if not (os.path.exists(vision) and os.access(vision, os.X_OK)):
++        optional.append("bin/vision_ocr 未编译（可选）")
++
++    if problems:
++        return Check("关键依赖", "fail", "；".join(problems), EXIT_CONFIG,
++                     "补齐上述依赖/CLI 路径后重新诊断；固定路径不要写成命令片段。")
++    detail = "python %s / websocket / doubao / Chrome / lark-cli 路径均就位" % sys.version.split()[0]
++    if optional:
++        detail += "；可选项：" + "、".join(optional)
++    return Check("关键依赖", "ok", detail)
++
++
++# ---------- 3. 本人 OAuth 身份与 Glata 卡片可读 ----------
++
++def check_lark_identity():
++    import read_oncall_chat as core
++    try:
++        runner = core.LarkRunner()
++        data = runner.call(["contact", "+search-user", "--user-ids", "me", "--format", "json"])
++        users = (data.get("data") or {}).get("users") or []
++        if len(users) != 1:
++            return Check("本人身份", "fail", "本人查询未返回唯一用户", EXIT_LARK,
++                         "用固定独立 CLI 完成本人 OAuth 授权后重跑诊断；不要换机器人身份。")
++        me = users[0]
++        if (me.get("open_id") != project_config.get_setting("target_user_id")
++                or (me.get("localized_name") or "").strip()
++                != project_config.get_setting("target_user_name").strip()):
++            return Check("本人身份", "fail", "CLI 登录用户与本机本人配置不一致", EXIT_LARK,
++                         "用同一份 CLI 查询本人，核对 config.local.json 的 target_user_id / 姓名；不自动改 ID。")
++        msg_data = runner.call(["im", "+chat-messages-list", "--chat-id", core.CHAT_ID,
++                     "--page-size", "1", "--no-reactions", "--format", "json"])
++        messages = (msg_data.get("data") or {}).get("messages")
++        if not isinstance(messages, list):
++            raise RuntimeError("Glata 读取响应缺少 messages")
++        return Check("本人身份与 Glata 可读", "ok", "本人身份一致，Glata 会话消息可读（未输出个人值）")
++    except core.LarkAuthError as exc:
++        return Check("本人身份", "fail", exc.reason, EXIT_LARK,
++                     "在本机终端用固定独立 CLI 完成本人 OAuth；网页 Chrome 登录不能替代 CLI 授权。")
++    except RuntimeError as exc:
++        return Check("本人身份/Glata 可读", "fail", str(exc)[:200], EXIT_LARK,
++                     "核对本人授权与 Glata 会话读取权限；不删去重 state、不换身份。")
++
++
++# ---------- 4. doubao 登录 / 目录 / 推理健康（分层，不污染会话） ----------
++
++def _doubao_bin():
++    return os.environ.get("DOUBAO_CLI_BIN") or shutil.which("doubao") or "doubao"
++
++
++def _last_ai_failures():
++    """读取本地最近一次 AI 失败时间与原因；只读，不改 state。"""
++    records = []
++    sess_path = os.path.join(ONCALL_DIR, ".ai_sessions.json")
++    timed = {}
++    try:
++        with open(sess_path, encoding="utf-8") as f:
++            sess = json.load(f)
++        for key, val in sess.items():
++            if isinstance(val, dict) and val.get("timed_out_at"):
++                timed[key] = float(val["timed_out_at"])
++    except (OSError, ValueError):
++        pass
++
++    state_path = os.path.join(ONCALL_DIR, ".watch_state.json")
++    status_by_key = {}
++    try:
++        with open(state_path, encoding="utf-8") as f:
++            state = json.load(f)
++        for key, val in (state.get("tasks") or {}).items():
++            status_by_key[key] = val.get("status")
++    except (OSError, ValueError):
++        pass
++
++    for key, ts in timed.items():
++        records.append((ts, key, status_by_key.get(key) or "超时记录"))
++
++    records.sort(reverse=True)
++    out = []
++    for ts, key, status in records[:3]:
++        out.append("%s %s（本地记录；原因以 AI 日志 [error] 为准）"
++                   % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), status))
++    return out
++
++def _inference_probe(model, timeout):
++    """可选隔离推理探测：临时 -C 目录、不 resume、不写默认模型；返回 (ok, detail)。"""
++    tmp = tempfile.mkdtemp(prefix="glata-model-health-")
++    try:
++        cmd = [_doubao_bin(), "-C", tmp, "-p", "reply with the single word: ok",
++               "--model", model, "--output-format", "text"]
++        r = _run(cmd, timeout=timeout)
++        if r.returncode != 0:
++            return False, "隔离推理调用 exit=%d: %s" % (r.returncode, (r.stderr or r.stdout)[:160])
++        if not (r.stdout or "").strip():
++            return False, "隔离推理调用无返回内容"
++        return True, "隔离临时目录推理调用在 %ds 内有返回" % timeout
++    except subprocess.TimeoutExpired:
++        return False, "隔离推理调用 %ds 超时（不代表目录不可用）" % timeout
++    finally:
++        shutil.rmtree(tmp, ignore_errors=True)
++
++
++def check_doubao_model():
++    binpath = _doubao_bin()
++    if not os.path.isfile(os.path.expanduser(binpath)):
++        return Check("doubao cli", "fail", "找不到 doubao cli：%s" % binpath, EXIT_MODEL,
++                     "安装 doubao 客户端或设置 DOUBAO_CLI_BIN；不改动 AI 超时配置。")
++
++    # L1 登录态（只读）
++    try:
++        r = _run([binpath, "auth", "status", "--verify"], timeout=MODEL_HEALTH_TIMEOUT)
++    except subprocess.TimeoutExpired:
++        return Check("doubao 登录", "fail", "auth status %ds 超时" % MODEL_HEALTH_TIMEOUT,
++                     EXIT_MODEL, "检查 doubao 账号登录状态；不自动登出或换身份。")
++    if r.returncode != 0 or (r.stdout and "登录成功" not in r.stdout):
++        return Check("doubao 登录", "fail", "账号未通过验证（exit=%d）" % r.returncode,
++                     EXIT_MODEL, "在本机完成 doubao 登录；目录可用不等于推理服务可用。")
++
++    # L2 模型目录（只读，不接受 --model 写入）
++    try:
++        r = _run([binpath, "model", "list", "--output-format", "text"],
++                 timeout=MODEL_HEALTH_TIMEOUT)
++    except subprocess.TimeoutExpired:
++        return Check("模型目录", "fail", "model list %ds 超时" % MODEL_HEALTH_TIMEOUT,
++                     EXIT_MODEL, "模型目录请求超时；稍后重试，不放大 AI 任务 420s 超时。")
++    catalog = r.stdout or ""
++    if r.returncode != 0:
++        return Check("模型目录", "fail", "model list 退出码 %d" % r.returncode,
++                     EXIT_MODEL, "模型目录请求失败；稍后重试，不放大 AI 任务 420s 超时。")
++    if catalog and DEFAULT_MODEL not in catalog:
++        return Check("模型目录", "fail", "目标模型 %s 不在可用列表" % DEFAULT_MODEL,
++                     EXIT_MODEL, "核对模型名称；目录与推理服务是两层，需分别确认。")
++
++    failures = _last_ai_failures()
++    if INFERENCE_HEALTH:
++        ok, detail = _inference_probe(DEFAULT_MODEL, MODEL_HEALTH_TIMEOUT)
++        if ok:
++            status, code = "ok", EXIT_OK
++        else:
++            status, code = "fail", EXIT_MODEL
++        detail = "登录与目录通过；" + detail
++        if failures:
++            detail += "；最近本地失败：" + "；".join(failures)
++        return Check("doubao 推理健康", status, detail, code,
++                     "推理探测失败不等于目录不可用；按 AI 日志排查上游/网络，不改 420s。")
++
++    detail = ("登录与模型目录通过；推理健康本轮未探测（默认不发提示词，避免污染项目会话）。"
++               "AI 单次超时仍可能在运行期出现，诊断有界、不放大 420s。")
++    if failures:
++        detail += " 最近本地 AI 失败：" + "；".join(failures)
++    return Check("doubao 登录/目录", "warn", detail, EXIT_OK,
++                 "如需真实推理探测，显式设置 GLATA_INFERENCE_HEALTH=1 后重跑 --diagnose。")
++
++
++# ---------- 5. 专用 Chrome / CDP / profile 与 Glata 会话 DOM ----------
++
++def _ps_browser_lines():
++    try:
++        r = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True)
++        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
++    except Exception:
++        return []
++
++
++def check_browser_session():
++    if not cdp_client.is_alive():
++        return Check("专用浏览器", "fail", "CDP %s 无响应（浏览器未运行）" % cdp_client.CDP_PORT,
++                     EXIT_BROWSER, "先 python3 cdp_client.py --ensure-browser 拉起同 profile 后台窗口，再诊断会话。")
++
++    # 归属校验：端口必须绑定本专用 profile，避免把别的 Chrome 实例当专用浏览器。
++    matched = []
++    for line in _ps_browser_lines():
++        fields = line.split(None, 1)
++        if len(fields) == 2 and fields[0].isdigit() and cdp_client._matches_browser_command(fields[1]):
++            matched.append(fields[0])
++    if not matched:
++        return Check("浏览器 profile 归属", "fail",
++                     "CDP 在线但进程未匹配专用端口/profile；归属未知，拒绝自动切换模式",
++                     EXIT_CONFLICT, "确认 9222 端口对应的 --user-data-dir=%s；不要复用其他 Chrome profile。"
++                     % cdp_client.PROFILE_DIR)
++
++    try:
++        pages = cdp_client._pages()
++    except Exception as exc:
++        return Check("CDP 页面枚举", "fail", "读取 CDP targets 失败：%s" % exc, EXIT_BROWSER,
++                     "重试诊断；持续失败则检查专用 Chrome 是否损坏后重启同 profile 实例。")
++
++    glata_pages = [t for t in pages if "glata.bytedance.com" in (t.get("url") or "")]
++    if not glata_pages:
++        # 未打开 Glata 页：不凭 about:blank 判定未登录，也不凭 URL 定性。
++        return Check("Glata 会话 DOM", "warn", "当前无 Glata 标签页；未判定登录态", EXIT_OK,
++                     "启动后由读取流程打开详情页；若随后跳扫码页，按 headed 人工恢复处理。")
++
++    page = glata_pages[0]
++    body = ""
++    title = ""
++    try:
++        conn = cdp_client._Conn(page["webSocketDebuggerUrl"])
++        try:
++            conn.call("Page.enable")
++            title = conn.ev("document.title") or ""
++            body = conn.ev("document.body ? document.body.innerText : ''") or ""
++        finally:
++            conn.close()
++    except Exception as exc:
++        return Check("Glata 会话 DOM", "fail", "页面读取失败：%s" % exc, EXIT_BROWSER,
++                     "CDP 连接异常；保留 profile 数据，必要时重启同 profile 专用浏览器。")
++
++    if any(m in body for m in LOGIN_MARKERS):
++        return Check("Glata 会话 DOM", "fail", "页面为飞书扫码登录态（DOM 正文判定，非 URL 推断）",
++                     EXIT_BROWSER, "同专用 profile 起 headed 窗口本人扫码/SSO；回跳接待页后再回后台 headless 复检。")
++
++    if any(m in body for m in RECEPTION_MARKERS):
++        mode = cdp_client.running_browser_mode()
++        return Check("Glata 会话 DOM", "ok",
++                     "接待页已渲染（标题 %s，模式 %s）；会话可读，未按 URL 定性" % (title, mode))
++
++    return Check("Glata 会话 DOM", "unknown", "页面已加载但正文既非扫码也非接待标记：%s" % body[:120],
++                 EXIT_BROWSER, "打开工单详情页确认真实字段；字段未就绪按加载/解析失败重试，不当作无会话。")
++
++
++# ---------- 6. 可选提醒前置 ----------
++
++def check_notify(mode):
++    if mode == "off":
++        return Check("提醒前置", "skip", "notify-mode off：不实例化提醒管理器；不影响正常 AI 分析落盘")
++    try:
++        import ticket_notify
++        import read_oncall_chat as core
++        ticket_notify.create_manager(mode, core, lambda *_: None)
++        return Check("提醒前置", "ok", "提醒模式 %s 配置校验通过" % mode)
++    except ticket_notify.NotifyError as exc:
++        return Check("提醒前置", "fail", str(exc)[:200], EXIT_NOTIFY,
++                     "核对提醒机器人/通知会话配置；不需要提醒时用默认 off 启动。")
++    except Exception as exc:
++        return Check("提醒前置", "fail", "提醒管理器初始化异常：%s" % exc, EXIT_NOTIFY,
++                     "排查 ticket_notify 配置；off 模式可跳过此项。")
++
++
++# ---------- 7. 已有进程 / 冲突 ----------
++
++def existing_process():
++    """只读扫描；返回 monitor / 活跃 AI / 浏览器归属信息，不杀任何进程。
++
++    browser_lines 保留全部疑似浏览器进程（含端口/profile 不匹配者），归属判定交给
++    _conflict_check 与 check_browser_session，避免预过滤把错误 profile 分支变成死代码。
++    """
++    monitor, ai_jobs, browser_lines = [], [], []
++    for line in _ps_browser_lines():
++        fields = line.split(None, 1)
++        if len(fields) != 2 or not fields[0].isdigit():
++            continue
++        cmd = fields[1]
++        if "watch_and_run.py" in cmd:
++            monitor.append({"pid": int(fields[0]), "cmd": cmd})
++        elif "oncall_ai_summary.py" in cmd:
++            ai_jobs.append({"pid": int(fields[0]), "cmd": cmd})
++        elif ("--type=" not in cmd
++              and ("chrome" in cmd.lower() or "--remote-debugging-port" in cmd)):
++            browser_lines.append({"pid": int(fields[0]), "cmd": cmd})
++    return {"monitor": monitor, "ai_jobs": ai_jobs, "browser_lines": browser_lines}
++
++
++def _watch_pid_valid():
++    pid_file = os.path.join(ROOT, ".watch.pid")
++    try:
++        with open(pid_file) as f:
++            pid = f.read().strip()
++        if not pid.isdigit():
++            return None
++        cmd = subprocess.run(["ps", "-p", pid, "-o", "command="],
++                             capture_output=True, text=True).stdout
++        return int(pid) if "watch_and_run.py" in cmd else None
++    except OSError:
++        return None
++
++
++# ---------- 汇总编排 ----------
++
++def run_preflight(notify_mode="off", interactive=False, diagnose=False, recover=False):
++    checks = []
++
++    cfg = check_config()
++    checks.append(cfg)
++    if cfg.exit_code != EXIT_OK:
++        return cfg.exit_code, checks
++
++    deps = check_deps()
++    checks.append(deps)
++    if deps.exit_code != EXIT_OK:
++        return deps.exit_code, checks
++
++    lark = check_lark_identity()
++    checks.append(lark)
++    if lark.exit_code != EXIT_OK:
++        return lark.exit_code, checks
++
++    model = check_doubao_model()
++    checks.append(model)
++    if model.exit_code != EXIT_OK:
++        return model.exit_code, checks
++
++    proc = existing_process()
++    if proc["monitor"] and not diagnose:
++        pid = _watch_pid_valid()
++        checks.append(Check("已有监控", "ok",
++                            "检测到 watch_and_run 已运行（pid %s）；不重复启动，不停浏览器/AI"
++                            % (pid or proc["monitor"][0]["pid"])))
++        return EXIT_OK, checks
++
++    # 活跃 AI 只保留记录，不中断；模式/归属冲突在此拒绝自动切换。
++    conflict = _conflict_check(proc)
++    if conflict:
++        checks.append(conflict)
++        if conflict.exit_code != EXIT_OK:
++            return conflict.exit_code, checks
++
++    browser = check_browser_session()
++    checks.append(browser)
++    if browser.exit_code != EXIT_OK:
++        if diagnose or not interactive or not recover:
++            return browser.exit_code, checks
++        rc = recover_headed_login()
++        if rc == EXIT_OK:
++            checks.append(Check("headed 恢复", "ok", "回跳接待页成功，已回 headless 复检通过"))
++        else:
++            checks.append(Check("headed 恢复", "fail",
++                                "登录未在 %ds 有界等待内完成，未启动 monitor" % LOGIN_WAIT,
++                                rc, "完成扫码/SSO 后重跑 bash start.sh；不复制其他 profile 凭证。"))
++        return rc, checks
++
++    notify = check_notify(notify_mode)
++    checks.append(notify)
++    if notify.exit_code != EXIT_OK:
++        return notify.exit_code, checks
++
++    return EXIT_OK, checks
++
++
++def _conflict_check(proc):
++    # 占用本专用端口、但 profile 不属于专用实例的浏览器：拒绝自动切模式。
++    our_port = "--remote-debugging-port=%d" % cdp_client.CDP_PORT
++    for b in proc["browser_lines"]:
++        cmd = b["cmd"]
++        if our_port in cmd and not cdp_client._matches_browser_command(cmd):
++            return Check("浏览器归属冲突", "fail",
++                         "端口 %d 存在归属未知的浏览器进程（pid %s）" % (cdp_client.CDP_PORT, b["pid"]),
++                         EXIT_CONFLICT,
++                         "确认该进程的 --user-data-dir；不要把其他 profile 的登录态复制到专用 profile。")
++    if proc["ai_jobs"]:
++        return Check("活跃 AI 任务", "warn",
++                     "检测到 %d 个活跃 oncall_ai_summary 子进程；予以保留，不中断、不回放旧单"
++                     % len(proc["ai_jobs"]), EXIT_OK)
++    return None
++
++
++def recover_headed_login(wait=LOGIN_WAIT):
++    """仅交互 TTY 调用：同 profile 起 headed，有界等待实际回跳接待页，再回 headless 复检。
++
++    超时不杀业务 state；返回退出码。非交互场景不应进入本函数。
++    """
++    if not sys.stdin.isatty():
++        return EXIT_BROWSER
++    os.environ["GLATA_BROWSER_MODE"] = "headed"
++    if not cdp_client.ensure_chrome(mode="headed"):
++        return EXIT_BROWSER
++    cdp_client._open_page(os.environ.get("GLATA_HOME_URL", "https://glata.bytedance.com"))
++
++    deadline = time.monotonic() + wait
++    while time.monotonic() < deadline:
++        time.sleep(5)
++        if _session_rendered():
++            # 回 headless：关闭 headed 专用实例后同 profile 重启后台浏览器并复检。
++            cdp_client.stop_browser()
++            os.environ["GLATA_BROWSER_MODE"] = "headless"
++            if not cdp_client.ensure_chrome(mode="headless"):
++                return EXIT_BROWSER
++            recheck = check_browser_session()
++            return EXIT_OK if recheck.exit_code == EXIT_OK else EXIT_BROWSER
++    return EXIT_RECOVERY_TIMEOUT
++
++
++def _session_rendered():
++    try:
++        for page in cdp_client._pages():
++            if "glata.bytedance.com" not in (page.get("url") or ""):
++                continue
++            conn = cdp_client._Conn(page["webSocketDebuggerUrl"])
++            try:
++                conn.call("Page.enable")
++                body = conn.ev("document.body ? document.body.innerText : ''") or ""
++            finally:
++                conn.close()
++            if any(m in body for m in RECEPTION_MARKERS):
++                return True
++    except Exception:
++        return False
++    return False
++
++
++def _print_report(checks, code):
++    for c in checks:
++        mark = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]",
++                "skip": "[SKIP]", "unknown": "[????]"}.get(c.status, "[????]")
++        line = "%s %-22s %s" % (mark, c.name, c.detail)
++        print(line)
++        if c.next_step:
++            print("       下一步：%s" % c.next_step)
++    print("-" * 64)
++    print("诊断结论退出码：%d" % code)
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description="启动前统一诊断；--diagnose 只读，不干预活跃实例")
++    ap.add_argument("--preflight", action="store_true", help="启动前预检（供 start.sh 调用）")
++    ap.add_argument("--diagnose", action="store_true", help="只读完整诊断；已有 monitor 也不短路、不启动 monitor")
++    ap.add_argument("--auth-on-failure", action="store_true", help="预检身份失败时委托既有本人授权流程")
++    ap.add_argument("--recover-on-login", action="store_true",
++                    help="浏览器会话失效时，仅交互 TTY 下同 profile 起 headed 有界等待回跳，成功后回 headless 复检")
++    ap.add_argument("--notify-mode", choices=("off", "human", "all"), default="off")
++    ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
++    args = ap.parse_args(argv)
++
++    interactive = sys.stdin.isatty()
++    code, checks = run_preflight(args.notify_mode, interactive=interactive,
++                                  diagnose=args.diagnose, recover=args.recover_on_login)
++
++    if args.json:
++        print(json.dumps({"exit_code": code, "checks": [c.as_dict() for c in checks]},
++                         ensure_ascii=False, indent=2))
++    else:
++        _print_report(checks, code)
++
++    # 身份失败且显式要求授权恢复时，才委托既有 CLI 授权流程。
++    # 非交互后台不发起登录：recover_user_auth 内部独立 TTY 守卫，非 TTY 直接退 4。
++    if code == EXIT_LARK and args.auth_on_failure and not args.diagnose:
++        import deploy_check
++        import read_oncall_chat as core
++        try:
++            failed = next(c for c in checks if c.exit_code == EXIT_LARK)
++            fake = core.LarkAuthError()
++            recovered = deploy_check.recover_user_auth(fake)
++            return recovered
++        except Exception as exc:  # 授权未完成不伪装成功
++            print("[错误] 本机授权未完成：%s；未启动监控。" % exc)
++            return EXIT_LARK
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/test_startup_diag.py b/test_startup_diag.py
+new file mode 100644
+index 0000000..9f57b9e
+--- /dev/null
++++ b/test_startup_diag.py
+@@ -0,0 +1,232 @@
++#!/usr/bin/env python3
++"""启动诊断离线回归：不联网、不读真实 profile/凭证、不启动浏览器或监控。
++
++覆盖退出分类、模型分层判定、浏览器 DOM/归属、冲突保留、非交互不恢复。
++"""
++import json
++import os
++import subprocess
++import tempfile
++import types
++import unittest
++from unittest.mock import patch, Mock
++
++import startup_diag as diag
++
++
++def _fake_core(auth_error=None, runner=None):
++    core = types.SimpleNamespace()
++    core.LarkAuthError = auth_error or type("LarkAuthError", (RuntimeError,), {"reason": "x"})
++    core.LarkRunner = Mock(return_value=runner or Mock())
++    core.find_lark_clis = Mock(return_value=["/usr/local/bin/lark-cli"])
++    core.CHAT_ID = "oc_fake"
++    return core
++
++
++class ConfigDepsTests(unittest.TestCase):
++    def test_config_failure_classifies_exit1(self):
++        with patch.object(diag.project_config, "check_config", side_effect=ValueError("缺 chat_id")):
++            r = diag.check_config()
++        self.assertEqual(r.exit_code, diag.EXIT_CONFIG)
++        self.assertEqual(r.status, "fail")
++        self.assertIn("config.local.json", r.next_step)
++
++    def test_deps_missing_chrome_is_exit1(self):
++        fake_core = _fake_core()
++        with patch.dict("sys.modules", {"read_oncall_chat": fake_core}), \
++             patch.object(diag.cdp_client, "CHROME_BIN", "/no/such/chrome"), \
++             patch.object(diag.shutil, "which", return_value=None):
++            r = diag.check_deps()
++        self.assertEqual(r.exit_code, diag.EXIT_CONFIG)
++        self.assertEqual(r.status, "fail")
++
++
++class LarkIdentityTests(unittest.TestCase):
++    def test_auth_error_classifies_exit2(self):
++        class AuthErr(RuntimeError):
++            reason = "令牌已过期"
++        runner = Mock()
++        runner.call.side_effect = AuthErr()
++        core = _fake_core(auth_error=AuthErr, runner=runner)
++        with patch.dict("sys.modules", {"read_oncall_chat": core}):
++            r = diag.check_lark_identity()
++        self.assertEqual(r.exit_code, diag.EXIT_LARK)
++        self.assertIn("令牌已过期", r.detail)
++
++    def test_identity_mismatch_classifies_exit2(self):
++        runner = Mock()
++        runner.call.return_value = {"data": {"users": [
++            {"open_id": "ou_other", "localized_name": "别人"}]}}
++        core = _fake_core(runner=runner)
++        with patch.dict("sys.modules", {"read_oncall_chat": core}), \
++             patch.object(diag.project_config, "get_setting", side_effect=lambda k, d="": {
++                 "target_user_id": "ou_me", "target_user_name": "本人"}.get(k, d)):
++            r = diag.check_lark_identity()
++        self.assertEqual(r.exit_code, diag.EXIT_LARK)
++
++
++class ModelTests(unittest.TestCase):
++    def _run(self, stdout="", rc=0):
++        return subprocess.CompletedProcess([], rc, stdout=stdout, stderr="")
++
++    def test_auth_failure_classifies_exit3(self):
++        with patch.object(diag, "_doubao_bin", return_value="doubao"), \
++             patch.object(diag.os.path, "isfile", return_value=True), \
++             patch.object(diag, "_run", return_value=self._run(rc=1)), \
++             patch.object(diag, "_last_ai_failures", return_value=[]):
++            r = diag.check_doubao_model()
++        self.assertEqual(r.exit_code, diag.EXIT_MODEL)
++
++    def test_catalog_missing_model_classifies_exit3(self):
++        with patch.object(diag, "_doubao_bin", return_value="doubao"), \
++             patch.object(diag.os.path, "isfile", return_value=True), \
++             patch.object(diag, "_run", side_effect=[
++                 self._run(stdout="登录成功"),
++                 self._run(stdout="seed-lite-7b\n")]), \
++             patch.object(diag, "_last_ai_failures", return_value=[]):
++            r = diag.check_doubao_model()
++        self.assertEqual(r.exit_code, diag.EXIT_MODEL)
++        self.assertIn("不在可用列表", r.detail)
++
++    def test_catalog_ok_inference_not_probed_is_warn_ok(self):
++        with patch.object(diag, "_doubao_bin", return_value="doubao"), \
++             patch.object(diag.os.path, "isfile", return_value=True), \
++             patch.object(diag, "_run", side_effect=[
++                 self._run(stdout="登录成功"),
++                 self._run(stdout=diag.DEFAULT_MODEL + "  Flash\n")]), \
++             patch.object(diag, "INFERENCE_HEALTH", False), \
++             patch.object(diag, "_last_ai_failures", return_value=["2026-11-24 14:07:42 giveup"]):
++            r = diag.check_doubao_model()
++        self.assertEqual(r.exit_code, diag.EXIT_OK)
++        self.assertEqual(r.status, "warn")
++        self.assertIn("推理健康本轮未探测", r.detail)
++        self.assertIn("14:07:42", r.detail)
++
++    def test_opt_in_inference_failure_still_exit3(self):
++        with patch.object(diag, "_doubao_bin", return_value="doubao"), \
++             patch.object(diag.os.path, "isfile", return_value=True), \
++             patch.object(diag, "_run", side_effect=[
++                 self._run(stdout="登录成功"),
++                 self._run(stdout=diag.DEFAULT_MODEL + "\n")]), \
++             patch.object(diag, "INFERENCE_HEALTH", True), \
++             patch.object(diag, "_inference_probe", return_value=(False, "隔离推理调用 20s 超时")), \
++             patch.object(diag, "_last_ai_failures", return_value=[]):
++            r = diag.check_doubao_model()
++        self.assertEqual(r.exit_code, diag.EXIT_MODEL)
++        self.assertIn("隔离推理调用", r.detail)
++
++    def test_last_failures_reads_local_state(self):
++        tmp = tempfile.mkdtemp()
++        with open(os.path.join(tmp, ".ai_sessions.json"), "w") as f:
++            json.dump({"ai_x": {"session_id": "s", "timed_out_at": 1795499262.0}}, f)
++        with open(os.path.join(tmp, ".watch_state.json"), "w") as f:
++            json.dump({"tasks": {"ai_x": {"status": "giveup"}}}, f)
++        with patch.object(diag, "ONCALL_DIR", tmp):
++            out = diag._last_ai_failures()
++        self.assertTrue(out and "giveup" in out[0])
++
++
++class BrowserTests(unittest.TestCase):
++    def test_cdp_down_classifies_exit4(self):
++        with patch.object(diag.cdp_client, "is_alive", return_value=False):
++            r = diag.check_browser_session()
++        self.assertEqual(r.exit_code, diag.EXIT_BROWSER)
++
++    def test_unknown_port_profile_classifies_exit6(self):
++        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
++             patch.object(diag, "_ps_browser_lines",
++                           return_value=["1234 /Other/Chrome --remote-debugging-port=9222"]), \
++             patch.object(diag.cdp_client, "_matches_browser_command", return_value=False):
++            r = diag.check_browser_session()
++        self.assertEqual(r.exit_code, diag.EXIT_CONFLICT)
++
++    def test_login_dom_classifies_exit4(self):
++        page = {"webSocketDebuggerUrl": "ws://x", "url": "https://glata.bytedance.com/ens/login"}
++        conn = Mock()
++        conn.ev.side_effect = ["Feishu - Log in", "Log In With QR Code\nScan this QR code"]
++        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
++             patch.object(diag, "_ps_browser_lines",
++                           return_value=["1234 /Chrome --remote-debugging-port=9222"]), \
++             patch.object(diag.cdp_client, "_matches_browser_command", return_value=True), \
++             patch.object(diag.cdp_client, "_pages", return_value=[page]), \
++             patch.object(diag.cdp_client, "_Conn", return_value=conn):
++            r = diag.check_browser_session()
++        self.assertEqual(r.exit_code, diag.EXIT_BROWSER)
++        self.assertIn("扫码登录态", r.detail)
++
++    def test_reception_dom_is_ok(self):
++        page = {"webSocketDebuggerUrl": "ws://x", "url": "https://glata.bytedance.com/ens/reception"}
++        conn = Mock()
++        conn.ev.side_effect = ["Glata", "Service Desk\nAll Tickets\nAI Insights\nChat"]
++        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
++             patch.object(diag, "_ps_browser_lines",
++                           return_value=["1234 /Chrome --remote-debugging-port=9222"]), \
++             patch.object(diag.cdp_client, "_matches_browser_command", return_value=True), \
++             patch.object(diag.cdp_client, "_pages", return_value=[page]), \
++             patch.object(diag.cdp_client, "_Conn", return_value=conn), \
++             patch.object(diag.cdp_client, "running_browser_mode", return_value="headless"):
++            r = diag.check_browser_session()
++        self.assertEqual(r.exit_code, diag.EXIT_OK)
++        self.assertEqual(r.status, "ok")
++
++
++class NotifyTests(unittest.TestCase):
++    def test_off_skips_notify(self):
++        r = diag.check_notify("off")
++        self.assertEqual(r.status, "skip")
++        self.assertEqual(r.exit_code, diag.EXIT_OK)
++
++    def test_notify_error_classifies_exit5(self):
++        class NotifyError(Exception):
++            pass
++        ticket = types.SimpleNamespace(NotifyError=NotifyError,
++                                        create_manager=Mock(side_effect=NotifyError("缺通知会话")))
++        with patch.dict("sys.modules", {"ticket_notify": ticket,
++                                        "read_oncall_chat": _fake_core()}):
++            r = diag.check_notify("human")
++        self.assertEqual(r.exit_code, diag.EXIT_NOTIFY)
++
++
++class OrchestrationTests(unittest.TestCase):
++    def test_config_failure_short_circuits(self):
++        with patch.object(diag, "check_config",
++                          return_value=diag.Check("本机配置", "fail", "x", diag.EXIT_CONFIG)), \
++             patch.object(diag, "check_deps") as deps:
++            code, checks = diag.run_preflight()
++        self.assertEqual(code, diag.EXIT_CONFIG)
++        deps.assert_not_called()
++
++    def test_existing_monitor_plain_start_exit0(self):
++        with patch.object(diag, "check_config", return_value=diag.Check("本机配置", "ok", "")), \
++             patch.object(diag, "check_deps", return_value=diag.Check("关键依赖", "ok", "")), \
++             patch.object(diag, "check_lark_identity", return_value=diag.Check("身份", "ok", "")), \
++             patch.object(diag, "check_doubao_model", return_value=diag.Check("模型", "ok", "")), \
++             patch.object(diag, "existing_process",
++                          return_value={"monitor": [{"pid": 123, "cmd": "watch_and_run.py"}],
++                                         "ai_jobs": [], "browser_lines": []}), \
++             patch.object(diag, "_watch_pid_valid", return_value=123):
++            code, checks = diag.run_preflight()
++        self.assertEqual(code, diag.EXIT_OK)
++        self.assertTrue(any("不重复启动" in c.detail for c in checks))
++
++    def test_diagnose_does_not_short_circuit_on_monitor(self):
++        with patch.object(diag, "check_config", return_value=diag.Check("本机配置", "ok", "")), \
++             patch.object(diag, "check_deps", return_value=diag.Check("关键依赖", "ok", "")), \
++             patch.object(diag, "check_lark_identity", return_value=diag.Check("身份", "ok", "")), \
++             patch.object(diag, "check_doubao_model", return_value=diag.Check("模型", "ok", "")), \
++             patch.object(diag, "existing_process",
++                          return_value={"monitor": [{"pid": 123, "cmd": "watch_and_run.py"}],
++                                         "ai_jobs": [], "browser_lines": []}), \
++             patch.object(diag, "check_browser_session", return_value=diag.Check("Glata 会话 DOM", "ok", "")), \
++             patch.object(diag, "check_notify", return_value=diag.Check("提醒", "skip", "", 0)):
++            code, checks = diag.run_preflight(diagnose=True)
++        self.assertEqual(code, diag.EXIT_OK)
++        self.assertTrue(any(c.name == "Glata 会话 DOM" for c in checks))
++
++    def test_non_interactive_recovery_refused(self):
++        with patch.object(diag.sys.stdin, "isatty", return_value=False):
++            self.assertEqual(diag.recover_headed_login(), diag.EXIT_BROWSER)
++
++
++if __name__ == "__main__":
++    unittest.main()

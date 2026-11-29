@@ -211,16 +211,56 @@ class NotifyTests(unittest.TestCase):
             r=subprocess.run(['/bin/bash','start.sh']+argv,cwd=self.root,env=env,capture_output=True,text=True,timeout=8)
             self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             args=(self.root/'args.txt').read_text().splitlines()
-            mismatch=['-at','all'] if expected!='all' else ['-at']
-            wrong=subprocess.run(['bash','start.sh']+mismatch,cwd=self.root,env=env,capture_output=True,text=True,timeout=5)
-            self.assertEqual(wrong.returncode,2)
-            self.assertIn('参数未生效',wrong.stdout)
-            self.assertEqual(args[-2:],['--notify-mode',expected or 'off'])
+            if expected:
+                self.assertEqual(args[-2:],['--notify-mode',expected])
+            else:
+                self.assertNotIn('--notify-mode', args)
             pid=int((self.root/'.watch.pid').read_text());os.kill(pid,15)
             (self.root/'.watch.pid').unlink()
         for argv in [['-at','bad'],['-unknown'],['-at','all','extra']]:
             r=subprocess.run(['bash','start.sh']+argv,cwd=self.root,env=env,capture_output=True,text=True,timeout=5)
             self.assertEqual(r.returncode,2)
+
+    def test_start_sh_config_notify_mode_without_cli_override(self):
+        project=Path(__file__).resolve().parent
+        (self.root/'start.sh').write_text((project/'start.sh').read_text())
+        (self.root/'read_oncall_chat.py').write_text('CHAT_ID = "configured"\n')
+        (self.root/'fetch_glata_auto.py').write_text('CHAT_ID = "configured"\n')
+        bindir=self.root/'fakebin';bindir.mkdir()
+        calls=self.root/'calls.txt'
+        args=self.root/'args.txt'
+        fixture_config=self.root/'config.local.json'
+        stub=(self.root/'project_config.py')
+        stub.write_text(
+            'import json, os\n'
+            'def get_notify_mode():\n'
+            '    p=os.environ.get("GLATA_CONFIG_FILE")\n'
+            '    data=json.load(open(p)) if p and os.path.exists(p) else {}\n'
+            '    return data.get("notify_mode", "off")\n')
+        fakepy=bindir/'python3'
+        real_py=__import__('shlex').quote(__import__('sys').executable)
+        fakepy.write_text(
+            '#!/bin/bash\n'
+            'if [ "$1" = "-c" ]; then exec '+real_py+' -c "$2"; fi\n'
+            'if [ "$1" = "watch_and_run.py" ]; then printf "%s\\n" "$@" > "$TEST_ARGS"; shift; exec '+real_py+' -c "import time; time.sleep(30)"; fi\n'
+            'printf "%s\\n" "$@" >> "$TEST_CALLS"\n'
+            'exit 0\n')
+        fakepy.chmod(0o755)
+        env=dict(os.environ,PATH=str(bindir)+os.pathsep+os.environ['PATH'],
+                 GLATA_CONFIG_FILE=str(fixture_config),TEST_ARGS=str(args),TEST_CALLS=str(calls))
+        for mode in ('human','all'):
+            fixture_config.write_text(json.dumps({"notify_mode": mode}))
+            r=subprocess.run(['/bin/bash','start.sh'],cwd=self.root,env=env,
+                              capture_output=True,text=True,timeout=8)
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            calls_text=" ".join(calls.read_text().split())
+            watch_args=args.read_text().splitlines()
+            self.assertNotIn('--notify-mode', watch_args)
+            self.assertNotIn('--notify-mode', calls_text)
+            self.assertIn('ticket_notify.py --check', calls_text)
+            self.assertIn('startup_diag.py --preflight --auth-on-failure --recover-on-login', calls_text)
+            pid=int((self.root/'.watch.pid').read_text());os.kill(pid,15)
+            (self.root/'.watch.pid').unlink();calls.unlink();args.unlink()
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

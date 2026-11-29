@@ -12,14 +12,14 @@
 cd ~/glata_watch
 source .venv/bin/activate
 export PATH="$HOME/.local/glata-tools/bin:$PATH"
-export DOUBAO_CLI_BIN="$HOME/.local/glata-tools/bin/doubao"
+# doubao CLI 绝对路径写入 config.local.json 的 doubao_cli_bin；DOUBAO_CLI_BIN 仅兼容 env 覆盖。
 ```
 
 部署完成后以下三种启动方式任选一条，不连续执行：
 
 ```bash
 cd ~/glata_watch
-bash start.sh          # 人工工单自动分析，不发增强提醒
+bash start.sh          # 提醒模式取 config.local.json / env / 默认
 bash start.sh -at      # 人工工单：自动分析 + 机器人 @本人并电话加急
 bash start.sh -at all  # 所有 @本人的工单含告警都提醒；只有人工工单做 AI 分析
 ```
@@ -66,7 +66,7 @@ chmod 600 config.local.json
 python3 project_config.py --check
 ```
 
-`config.local.json` 不入 Git、不进分发包。`GLATA_CONFIG_FILE` 可指定其他 JSON 路径。非密钥配置优先级为 **环境变量 > 本机 JSON > 空默认**，修改后重启生效。机器人凭证中的 `app_id` 仍优先于环境/本机后备 App ID。
+`config.local.json` 是唯一本机编辑入口，不入 Git、不进分发包；`config.example.json` 仅发行占位，运行时不读取。非密钥配置优先级为 **CLI 显式参数 > 显式环境变量 > 本机 JSON > 安全默认**；env 键存在即标 `env`，空值按空值生效，不静默回落 JSON。诊断来源标签为 `env` / `json` / `missing` / `default` / `cli`，只返回标签不回显值；修改后重启生效。机器人 `bot_app_id` / `bot_app_secret` 只存本机 JSON（或成对一致的显式 env 覆盖），旧 `app_secret.json` 不再作为运行入口。
 
 | JSON 字段 | 环境变量 | 用途 |
 |---|---|---|
@@ -75,9 +75,35 @@ python3 project_config.py --check
 | `target_user_name` | `GLATA_TARGET_USER_NAME` | 本人姓名，跨应用 ID 的匹配兜底 |
 | `target_user_id` | `GLATA_TARGET_USER_ID` | 本人主要 open_id |
 | `target_user_ids` | `GLATA_TARGET_USER_IDS` | 多应用本人 ID 数组；环境变量用逗号分隔 |
-| `bot_app_id` | `GLATA_BOT_APP_ID` | 凭证未含 app_id 时的后备应用 ID |
+| `bot_app_id` | `GLATA_BOT_APP_ID` | 机器人应用 ID；凭证未含 app_id 时的后备应用 ID |
+| `bot_app_secret` | `GLATA_BOT_APP_SECRET` | 机器人应用 Secret，仅存本机 JSON，权限 600，不进日志/HTML/报告 |
+| `notify_open_id` | `GLATA_NOTIFY_OPEN_ID` | 提醒机器人应用下的本人 open_id，用于同名消歧；可选 |
 | `notify_chat_id` | `GLATA_NOTIFY_CHAT_ID` | 机器人外发提醒群，不是 Glata 私聊 |
 | `alert_reference_chat_id` | `GLATA_ALERT_REFERENCE_CHAT_ID` | 可选告警检索参考群，不是提醒群 |
+| `doubao_cli_bin` | `DOUBAO_CLI_BIN` | doubao CLI 绝对路径；优先填本机 JSON，未配置时调用层再在 PATH 找 `doubao`，env 仅兼容覆盖 |
+| `ai_model` | — | doubao 模型；CLI `--model` 覆盖优先，缺字段回落内置默认 `DeepSeek V4.1 Flash` |
+| `alert_history_days` | — | 告警/历史滚动窗口正整数 1..30，默认 3；缺字段兼容 3，显式空/0 报错 |
+| `allowed_skills` | — | 技能清单三态：`null`=legacy（旧 AI 继续，但不新增授权、不承诺隔离）；`[]`=显式 deny 全部；非空=申请清单。后两者运行时无强门禁，整条 AI fail-closed 拒绝，仅可配置/预览。描述符仅允许已核对技能 `switch-mcp`，`mode` 仅 `read_only`，`purpose` 为 1..128 字纯文本，动作限 `lookup/search/reverse/display` |
+| `watch_interval` | `GLATA_INTERVAL` | 轮询间隔秒数，整数 1..3600，默认 2；CLI `--interval` 显式传参优先 |
+| `browser_mode` | `GLATA_BROWSER_MODE` | 专用浏览器模式，仅 `headless`/`headed`，默认 `headless` |
+| `inference_health` | `GLATA_INFERENCE_HEALTH` | 是否做真实推理健康探测，布尔，默认 `false`；默认关闭以避免污染项目会话 |
+| `model_health_timeout` | `GLATA_MODEL_HEALTH_TIMEOUT` | 模型目录/推理探测超时秒数，整数 1..600，默认 20 |
+| `login_wait` | `GLATA_LOGIN_WAIT` | headed 登录有界等待秒数，整数 1..3600，默认 300 |
+| `dom_wait` | `GLATA_DOM_WAIT` | 登录/DOM 渲染有界等待秒数，整数 1..600，默认 15 |
+| `cdp_port` | `GLATA_CDP_PORT` | 专用 CDP 调试端口，整数 1024..65535，默认 9222 |
+| `cdp_profile` | `GLATA_CDP_PROFILE` | 专用浏览器 profile 目录，默认 `~/.glata_cdp_profile`；登录态不跨 profile 复用 |
+| `chrome_bin` | `GLATA_CHROME_BIN` | Chrome 可执行文件路径，默认本机 Google Chrome 路径 |
+| `home_url` | `GLATA_HOME_URL` | Glata 首页，必须为 `https://` 地址，默认 `https://glata.bytedance.com` |
+| `workers` | `GLATA_WORKERS` | 并行分析工单数，整数 1..16，默认 3；CLI `--workers` 优先 |
+| `ai_timeout` | `GLATA_AI_TIMEOUT` | 单次 AI 分析超时秒数，整数 1..3600，默认 420；CLI `--timeout` 优先 |
+| `notify_mode` | `GLATA_NOTIFY_MODE` | 提醒模式 `off`/`human`/`all`，默认 `off`；未显式 `-at` 时由内部 getter 解析，CLI `-at` / `--notify-mode` 仅在显式传入时优先并标 `cli` |
+| `background` | `GLATA_BG` | 是否纯后台不进入控制台，布尔，默认 `false` |
+| `ocr_img_dir` | `ONCALL_IMG_DIR` | OCR 图片临时目录，默认 `/private/tmp/oncall_imgs` |
+| `ocr_tesseract_bin` | `TESSERACT_BIN` | Tesseract 可执行文件，默认 `tesseract`（允许命令名或路径） |
+| `ocr_lang` | `OCR_LANG` | OCR 语言标签，默认 `eng+chi_sim`，仅允许小写字母数字与 `+ _ -` |
+| `ocr_vision_bin` | `VISION_OCR_BIN` | Vision OCR 可执行文件；留空时使用项目内置候选路径 |
+
+非隐私启动标量统一由 `project_config.get_startup_settings()` 读取，返回 `{value, source}`；`startup_diag.py`、`cdp_client.py`、`read_oncall_chat.py` 与 `watch_and_run.py` 不另读 env 默认值。`notify_open_id`、`doubao_cli_bin` 允许留空，但 example 模板必须列出。
 
 程序没有维护者个人身份默认值；配置缺失应明确失败，不允许静默扫描他人的会话。跨应用 open_id 不同，`target_user_ids` 必须只包含自己已确认的 ID。姓名兜底可能有同名风险，应按实际卡片核对。
 
@@ -103,12 +129,11 @@ python3 deploy_check.py --preflight  # 不显示真实值；验证固定 CLI 的
 ### 其他运行配置
 
 - `LARK_CLI_BIN`：固定独立飞书 CLI 路径，优先于 `lark_cli_bin`；未显式配置时优先 `~/bin/lark-cli`，最后保留旧客户端探测兼容。指定路径无效或授权失效时不会切换其他候选。
-- `DOUBAO_CLI_BIN`：豆包 CLI 路径；默认 `doubao`。
-- `GLATA_INTERVAL`：一键入口扫描周期秒数，默认 2。
+- `GLATA_INTERVAL`：一键入口扫描周期秒数，默认 2；经 `get_startup_settings()` 读取。
 - `GLATA_BROWSER_MODE`：默认 `headless`，显式登录用 `headed`。
 - `GLATA_CDP_PORT` / `GLATA_CDP_PROFILE` / `GLATA_CHROME_BIN`：专用 Chrome 端口、profile、可执行文件。
-- `GLATA_BOT_CREDENTIALS`：凭证路径，默认项目根 `app_secret.json`。
-- `GLATA_NOTIFY_OPEN_ID`：提醒机器人应用下的本人 ID，用于同名消歧。
+- `GLATA_INFERENCE_HEALTH` / `GLATA_MODEL_HEALTH_TIMEOUT` / `GLATA_LOGIN_WAIT` / `GLATA_DOM_WAIT`：推理健康开关、模型健康超时、登录等待、DOM 等待；标量经 `get_startup_settings()` 读取并附来源标签，不含身份/密钥。
+- 提醒机器人本人 ID 写入 JSON `notify_open_id`；不再维护旧凭证文件入口。
 - `VISION_OCR_BIN` / `TESSERACT_BIN` / `OCR_LANG` / `ONCALL_IMG_DIR`：OCR 引擎、语言和图片暂存位置。
 
 ## 浏览器后台与登录
@@ -137,7 +162,7 @@ python3 ticket_notify.py --check  # 仅鉴权、读成员、确认目标；不�
 
 ## AI、OCR 与告警参考
 
-默认模型保持 `DeepSeek V4.1 Flash`。提示词要求浓缩问题与补充信息各不超过 100 字，先找内部资料，未找到再查互联网；字数由模型生成，尚无自动逐项字数验收。
+默认模型保持 `DeepSeek V4.1 Flash`，唯一默认值定义在 `project_config.py`。可在 `config.local.json` 用 `ai_model` 指定模型；优先级：CLI `--model` 显式传参 > 配置 `ai_model` > 内置默认。模型名仅允许字母数字与空格 `. / _ - + :`，空值、非法字符或目录不可用会明确报错，不静默回退默认。提示词要求浓缩问题与补充信息各不超过 100 字，先找内部资料，未找到再查互联网；字数由模型生成，尚无自动逐项字数验收。
 
 聊天记录是输入主体；OpenAPI 不可见的 Copilot 摘要不补造。截图使用 macOS Vision OCR，失败时尝试 Tesseract；OCR 存在误识别和长度裁剪，图片占位符不能被当作已识别文字。
 

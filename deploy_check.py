@@ -211,13 +211,12 @@ def main():
 
     print("\n[2] 外部命令")
 
-    doubao = shutil.which("doubao") or shutil.which("doubao", path=os.environ.get("PATH", ""))
+    import project_config
+    doubao = shutil.which("doubao") or project_config.get_doubao_cli_bin()
     if doubao:
         ok("doubao cli", doubao)
-    elif os.environ.get("DOUBAO_CLI_BIN"):
-        ok("doubao cli", "DOUBAO_CLI_BIN=" + os.environ["DOUBAO_CLI_BIN"])
     else:
-        miss("doubao cli", "不在 PATH，需安装豆包客户端，或设 DOUBAO_CLI_BIN")
+        miss("doubao cli", "不在 PATH，需安装豆包客户端，或在 config.local.json 配 doubao_cli_bin")
 
     import cdp_client
     chrome = cdp_client.CHROME_BIN

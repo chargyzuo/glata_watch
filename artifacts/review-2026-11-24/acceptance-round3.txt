@@ -1,0 +1,96 @@
+第三轮独立验收记录（chat_id 提取 / 重试 / 去重 / 闭态判定）
+项目：/Users/bytedance/glata_watch
+验收时间：2026-11-24 12:20（Asia/Shanghai）
+验收方式：只读审查工作树差异 + 离线 unittest 回归 + 合成样本复现；未触网、未发工单、未打电话、未重启监控、未提交推送。
+基线提交：db5b274f3f3a4d48ee350fbe2d594cd898fdc74b
+
+一、总判定
+有条件通过。第三轮要求的收紧口径在代码路径与离线测试层均已落地：
+撤销了「closed 且无 chat_id 即自动 no_session」的推断；跳过只接受页面明确标记
+（或既有告警表单类型）；缺号且无确证回到字段未就绪重试；关闭标签跨行误抓已修。
+但本轮不构成「无值班号全覆盖」证明：真实可确证无会话的页面样本目前只有告警类型，
+explicit_no_session 标记暂无真实 DOM 来源（分支为预留），其余无号情形仍按重试处理。
+
+二、实测回归结果（本人独立执行，非引用实现代理自述）
+1. 仓库全量：.venv/bin/python -m unittest discover -s . -p "test_*.py"
+   Ran 110 tests in 15.262s，OK，退出码 0。
+   分文件用例数：test_ai_dedup 17、test_cdp_browser 10、test_lark_auth 22、
+   test_project_config 13、test_ticket_history 4、test_ticket_notify 15、
+   test_ticket_resolve 25、test_workflow 4。
+2. 本人离线审查套件：artifacts/review-2026-11-24/check_chat_id_classification.py
+   Ran 37 tests in 4.812s，OK，退出码 0（套件文件名不匹配仓库 test_*.py 发现规则）。
+
+三、逐条核对结论（证据位置为当前工作树文件:行）
+1. 关闭态不再自动等同无会话号 —— 通过
+   - cdp_client.py:381-388 与 :393-398：read_ticket 仅在 f["explicit_no_session"]
+     明确存在时才置 no_session 返回；closed/结束但无号、字段不全一律落到超时抛错。
+   - read_oncall_chat.py:508-519：ticket_info 缺 chat_id 时，:510 只认
+     explicit_no_session；:517 其余情况登记 PARSE 失败返回 None 重试，不写缓存。
+   - watch_and_run.py:127-133：定位分支跳过条件为 explicit_no_session/no_session
+     且无 chat_id；:316-322 主循环 resolved_no_session 入 seen 不重试。
+   - 全代码库 grep：explicit_no_session 只被读取，parse_fields 与任何 DOM 提取路径
+     均不赋值，即未发明网页字段/文案。
+2. 关闭标签跨行正则修复 —— 通过
+   - cdp_client.py:245-250：取值限定同行或紧接下一行，不跨空行；
+     :252-256 坏词表；:259-268 _clean_closure 把撞字段名/类型词的空标签清成 None。
+   - 复现旧缺陷样例 "Closure Type\n\nForm Type\nService Ticket"：closed=False、
+     closure_type=None、form_type=Service Ticket（本人离线复现 + 用例 :286）。
+3. 四类负向用例齐备且不误跳 —— 通过（test_ticket_resolve.py）
+   - :281 关闭无号且无明确标记 -> GlataFieldsNotReady（重试，不返回 no_session）。
+   - :286 空关闭标签 -> 不解析为 closed。
+   - :292 开放排队单无号无结束时间 -> FieldsNotReady。
+   - :296 旧结束时间 + 新一轮转人工/会话号 -> 保留 chat_id，不打 no_session。
+   - :306 部分 DOM -> FieldsNotReady；:302 空 body -> PageUnavailable。
+4. 故障分类与登录分流（第二轮已验收，第三轮未回退）—— 通过
+   - cdp_client.py:32/39/43 三类异常；read_oncall_chat.py:396-398 常量，
+     :484 登录、:488 加载、:492 解析、:496 未知异常归加载；:499 成功清失败登记。
+   - watch_and_run.py:337-349 登录失败单独 auth_retry 计数，不增 retry、不 giveup、
+     不入 seen；:262-268 重试放行对登录条目豁免 6 次定位预算；
+     :351-362 加载/解析仍走原 6 次预算，耗尽 giveup 入 seen。
+5. 保留语义 —— 通过
+   - 告警跳过：read_oncall_chat.py:501-507；watch_and_run.py:125-126、:309-315。
+   - 有历史 chat_id 的关闭单走成功分支：cdp_client.py:371-378；
+     watch_and_run.py:134-143；主循环 :323-329 保留「有群号且 closed」收尾跳过。
+   - 去重/并行 AI：watch_and_run.py:372-383 同转人工轮次合并，不启动第二个 AI。
+6. 事件归因（只读日志）
+   - logs/oncall-2026-11-24.log:22（11:31:14，工单 52269457）、:23（11:33:21，
+     工单 52285442）均为「工单页需要重新登录 Glata」，即专用浏览器网页登录态失效；
+     lark-cli OpenAPI 授权与该网页凭据独立。两条都属可重试故障，不是权威无值班号。
+
+四、残余受限（不得在对外结论中表述为已解决/全覆盖）
+R-A 真实「非告警且确无值班号」DOM 样本为 0。explicit_no_session 目前无页面来源，
+   现实中唯一可权威跳过的路径仍是 Alert/告警；开放工单若确实没有值班号，在出现
+   经确认的明确字段前只能重试到预算耗尽，不能被忽略。
+R-B 230002 仍映射 not_in_chat（read_oncall_chat.py:873-878）。未入群/权限不足与
+   群已关闭不可区分，不能据此反推无群；oncall_ai_summary.py:336-339 的 230002->
+   rc8 同口径未改（R8 范围外）。
+R-C 旧会话结束时间残留（W6 未闭环）：session_end_time 仍会单独置 closed
+   （cdp_client.py:302）。若工单重开、页面残留旧结束时间，主循环 watch_and_run.py
+   :323「group 且 closed」仍可能把新会话 seen 跳过。用例 :296 只在 read_ticket 层
+   保住 chat_id，未覆盖主循环该跳过分支；缺真实重开单样本。
+R-D 中文关闭类型正则（cdp_client.py:249）只支持同行取值，不像英文那样接下一行；
+   漏判偏向重试（不会误跳），但中文界面值在下一行时可能判成未关闭。
+R-E 仅缺 transfer_time、chat_id 可读的字段不全路径仍卡到超时 FieldsNotReady（R4）。
+R-F 兜底 oc_[0-9a-f]{32} 正则（cdp_client.py:289）仍可能误抓正文里他群号（R5）。
+R-G 工单缓存 7 天 TTL；命中缓存路径 read_oncall_chat.py:471-474 不复校无会话标记。
+   本次实测 .ticket_cache.json 共 173 条，无遗留 no_session 或「closed 且无号」条目；
+   但若旧版本曾写入此类条目，TTL 内仍会被直接返回跳过。
+R-H 运行中的监控进程仍是旧代码：PID 75681，2026-11-24 10:16:23 启动，
+   --notify-mode off。本轮改动需重启后才生效（按要求本轮未重启）；已入 seen 的
+   历史失败条目不会自动补发。
+R-I 未知兜底异常（read_oncall_chat.py:496）归为加载失败，烧定位预算，未单独分类。
+R-J 登录条目 auth_retry 无独立上限与过期时间；登录持续失效时会按 300s 无限重试，
+   无升级告警或超时收口（本轮范围未含）。
+
+五、边界与未触碰项
+- 未修改任何生产文件；本人仅更新了自己 artifacts 下的离线审查脚本。
+- 未操作真实工单、未发消息、未 @人、未电话加急；未重启监控；未提交、未推送。
+- 受保护内容原样保留：DEPLOY.md 本机既有改动；ticket_history.py、
+  test_ticket_history.py 未跟踪文件；oncall_ai_summary.py 审查前已存在的未提交改动。
+- 运行状态数据 .watch_state.json（seen 198、pending 2、tasks 13）与
+  .ticket_cache.json 仅读取，未写入。
+
+六、给下一轮验收的提醒
+- 复核 R-C 时需补主循环层用例：旧结束时间残留 + 新 chat_id + 新转人工，不得 seen。
+- 若未来接入页面明确无会话字段，先确认真实 DOM 文案与稳态（连续轮询一致）再启用
+  explicit_no_session 分支；在此之前不要把 Closure Type/结束时间单独当作无会话证据。

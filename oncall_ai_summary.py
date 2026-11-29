@@ -6,7 +6,7 @@
 流程:
   1. 取聊天记录（--chat-id 直接读 / --message-id 指定卡片 / 默认最新卡片）
   2. 聊天记录写入临时文件（oncall_chats/<key>_chat.txt）
-  3. 组装提示词，调用 `doubao -p <prompt> --model "DeepSeek V4.1 Flash"`
+  3. 组装提示词，调用 `doubao -p <prompt> --model <模型名>`
   4. 过滤 cli 元数据，输出并落盘（oncall_chats/<key>_summary.md）
 
 用法:
@@ -16,6 +16,7 @@
   python3 oncall_ai_summary.py --chat-id oc_xxx --limit 30 --timeout 600
 """
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -29,13 +30,42 @@ from ai_task_guard import (task_key, task_lock, TaskBusy, StateError, read_json,
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import read_oncall_chat as core
 
-from project_config import get_setting
+from project_config import get_setting, get_ai_model, is_valid_model_name, \
+    get_alert_history_days, get_skill_execution_policy, get_doubao_cli_bin
 
-DOUBAO_BIN = os.environ.get("DOUBAO_CLI_BIN", "doubao")
-MODEL = "DeepSeek V4.1 Flash"
+try:
+    import ticket_history as history_mod
+except Exception:  # 旧环境缺模块时保持原有行为
+    history_mod = None
+
+try:
+    import alert_history_window as ahw
+except Exception:
+    ahw = None
+
+import prompt_builder
+
+DOUBAO_BIN = get_doubao_cli_bin() or "doubao"
+# 模型默认取自 project_config 唯一权威来源；CLI --model 显式覆盖优先于本值。
+MODEL = get_ai_model()
 ALERT_REFERENCE_CHAT_ID = get_setting("alert_reference_chat_id")
 
-PROMPT_TPL = """你现在是一个字节跳动网络工程师，需要根据聊天记录生成浓缩问题和补充信息，均不超过100字，然后根据浓缩后的问题查询内部资料，是否有对应的案例和解决办法，如果内部资料搜索不到再搜索互联网。
+PROMPT_TPL = """你现在是一个字节跳动网络工程师。输入是本单 IT 值班号的完整聊天记录，以及本地召回的疑似历史工单。请按三步工作，不要跳步。
+
+【第一步：历史工单对齐（必须最先做）】
+见文末【历史工单候选】。逐条比对强特征：错误码原文、证书 CN/issuer、目标域名/URL、报错原文、影响范围、报告人/职场。
+- 判定为同一问题：写“同一问题：IT-xxxxx”，先复用该单已确认的结论与下一步，再说明本单新增证据是补充还是推翻。
+- 只是相似、证据不足：写“疑似同一问题（未确认）”，并列出缺哪一条证据。
+- 都不匹配：写“未匹配到历史同类工单”，再继续后面的检索。
+- 历史工单的报错原文属于“同类案例”来源，不得当作本单聊天记录原文；历史结论也不得当作本单已确认事实。
+
+【第二步：浓缩问题与检索特征】
+- 浓缩问题和补充信息各不超过100字（给人看）。
+- 另列“检索特征”（不限字数）：错误码原文、证书 CN/issuer、目标域名/URL、解析 IP、报错原文、影响范围（单人/多人/整个职场）。
+- 检索 query 必须包含上述强特征，不得只保留“打不开/连不上/访问不了”这类泛化描述；允许比浓缩问题更长。
+
+【第三步：检索顺序】
+1) 历史工单（已召回，含本地历史分析报告）；2) 企业内部资料；3) 公开资料——只有内部确实查不到才用公网，并标明“公开资料”。内部检索无结果时说明覆盖了哪些来源，不得直接断言“不存在”。
 
 【告警参考来源】
 告警群会话 ID：{alert_reference_chat_id}。查询内部资料时，同时将此群作为告警参考来源，按本单问题涉及的系统/服务、故障现象和相关时间检索直接相关的告警消息。
@@ -44,12 +74,25 @@ PROMPT_TPL = """你现在是一个字节跳动网络工程师，需要根据聊�
 
 【引用约束（必须遵守）】
 1. 引用任何报错原文时，必须标明来源归属：①本单聊天记录原文；②本单截图（聊天记录里只有 [Image: img_xxx] 占位符，看不到图中文字）；③同类案例工单/内部文档；④告警参考来源。不得把其他工单或告警群的报错原文当作本单原文复述。
-2. 聊天记录中的 [Image: img_xxx] 只是图片占位符，你无法看到图中文字。不得声称读到了图片内容；若需要图中信息，只能标注"需人工看图确认"。
+2. 聊天记录中的 [Image: img_xxx] 只是图片占位符，你无法看到图中文字。不得声称读到了图片内容；若需要图中信息，只能标注“需人工看图确认”。
 3. 引用内部检索结果时，给出工单号或文档标题/链接。当内部案例结论与本单可见证据不一致时，明确指出不一致，不要强行统一。
-4. 本单证据不足以判断的部分，直接写"未确认"，不要用其他案例的结论补齐。
+4. 本单证据不足以判断的部分，直接写“未确认”，不要用其他案例的结论补齐。
+5. 引用历史工单或本地历史分析报告时，写明工单号与报告文件名；与历史结论冲突时并列呈现，不得只保留一方。
+
+【输出结构（按此分节）】
+## 一、历史工单对齐
+## 二、浓缩问题与补充信息
+## 三、检索特征
+## 四、内部资料检索结果
+## 五、告警参考来源
+## 六、不一致与未确认
+## 七、建议下一步
 
 /#聊天记录内容 #/
 {chat}
+
+【历史工单候选（本地召回，仅作参考，不是本单原文）】
+{history}
 """
 
 # 超时后同一会话已经收到过完整问题。重试只请求续写，避免把整段聊天记录和问题再发一遍，
@@ -60,6 +103,23 @@ TIMEOUT_CONTINUE_PROMPT = (
     "不要重新读取聊天记录，不要重复检索已经查过的资料。"
 )
 TIMEOUT_HINT_TTL = 3600
+
+
+def _timeout_continue_prompt(days, t0, alert_block):
+    """超时续写仍复用既有会话（不清历史），但必须把本轮窗口边界与告警引用边界带上，
+    避免续写脱离本轮 provided alert block 与滚动窗口。"""
+    now_dt = datetime.datetime.fromtimestamp(t0)
+    start_dt = now_dt - datetime.timedelta(days=days)
+    boundary = ("本轮检索/引用边界：仅以 %s 为基准的滚动 %d 天窗口（%s 之后）为准；"
+                "不得引用窗口外的历史工单或告警消息。"
+                % (now_dt.strftime("%Y-%m-%d %H:%M"), days,
+                   start_dt.strftime("%Y-%m-%d %H:%M")))
+    if alert_block.strip():
+        alert_boundary = ("告警只能引用本轮已提供的告警参考段落；未在该段落出现的"
+                          "告警标记、消息 ID 或告警群链接不得写入结论。")
+    else:
+        alert_boundary = "本轮未提供任何可引用告警参考；不得编造或引用未核对的告警。"
+    return TIMEOUT_CONTINUE_PROMPT + "\n" + boundary + "\n" + alert_boundary
 
 
 def render_chat(messages, limit, runner=None, ocr=True):
@@ -243,11 +303,31 @@ def main():
                     help="聊天记录起始时间（ISO8601，如 2026-11-05T17:10:00+08:00）；不传则用工单页的转人工时间")
     ap.add_argument("--no-ocr", action="store_true", help="不对群内图片做本地 OCR")
     ap.add_argument("--timeout", type=int, default=420, help="doubao cli 超时秒数，默认 420（复杂检索可能超过 300s）")
-    ap.add_argument("--model", default=MODEL, help="模型，默认 DeepSeek V4.1 Flash")
+    ap.add_argument("--model", default=MODEL, help="模型；CLI 显式传入优先于 config.local.json 的 ai_model")
     ap.add_argument("--dry-run", action="store_true", help="只打印提示词，不调 doubao")
     ap.add_argument("--task-key", default=None, help="监控传入的同工单同轮次幂等键；通常无需手动指定")
     ap.add_argument("--raw", action="store_true", help="原样输出 doubao cli 的 stdout（不过滤元数据）")
     args = ap.parse_args()
+
+    if not is_valid_model_name(args.model):
+        ap.error("模型名非法（仅允许字母数字与空格 . / _ - + :，不接受 shell 元字符）：%s" % args.model)
+
+    # 技能策略 fail-closed：非 legacy（deny_all / requested）在无强门禁时整条拒绝，
+    # 在此之前不创建 runner、不 resolve_target、不碰会话 state、不发起任何 CLI / 工单调用。
+    try:
+        skill_policy = get_skill_execution_policy()
+    except ValueError as exc:
+        core.log("[error] 技能配置非法，拒绝启动 AI 链路：%s" % exc)
+        return 1
+    if not skill_policy["ai_execution_allowed"]:
+        core.log("[error] 技能策略 %s 不允许启动 AI 链路：%s"
+                 % (skill_policy["state"], skill_policy["reason"]))
+        return 12
+
+    # 告警 gate 关键模块缺失时不静默跳过硬审计：直接非零退出，不创建 runner / 不取票 / 不调 CLI。
+    if ahw is None:
+        core.log("[error] 关键模块 alert_history_window 缺失，告警 gate 不可用，拒绝启动 AI 链路")
+        return 13
 
     t0 = time.time()
     runner = core.LarkRunner()
@@ -284,6 +364,41 @@ def main():
     except (StateError, OSError) as exc:
         core.log("[error] AI 幂等/会话状态处理失败（%s），未清空状态" % type(exc).__name__)
         return 10
+
+
+def _fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None):
+    """告警参考群：中央按滚动窗口分页拉取 -> 本地裁剪 -> 相关性 gate -> 上下文段落。
+
+    窗口时刻 ``now`` 由本次运行固定 t0 传入，分页 / 裁剪期间不再另取 ``time.time()``。
+    有告警群但拉取失败 / 空结果时，建立带窗口的空 ReferenceResult：任何告警标记或群链接
+    都会被最终 gate 拒绝，不把 ``result=None`` 当作“全部放行”。
+    """
+    if not ALERT_REFERENCE_CHAT_ID or ahw is None:
+        return "", ahw.ReferenceResult() if ahw is not None else None
+    try:
+        window = ahw.build_window(ALERT_REFERENCE_CHAT_ID, days=days, now=now)
+        params = window.server_range_params()
+        d = runner.call(["im", "+chat-messages-list", "--chat-id", ALERT_REFERENCE_CHAT_ID,
+                         "--page-size", "50", "--format", "json", "--no-reactions",
+                         "--start", params["start"], "--end", params["end"],
+                         "--page-all", "--page-limit", "20"])
+        alert_msgs = (d.get("data") or {}).get("messages") or []
+        context = {"chat_text": chat_text,
+                   "ticket_title": (ticket or {}).get("ticket_title"),
+                   "chat_id": chat_id,
+                   "reporter": (ticket or {}).get("reporter_name")}
+        result = ahw.select_references(alert_msgs, window, context=context, max_items=10)
+        block = ahw.build_reference_block(result.accepted, window)
+        core.log("[alert] 窗口召回候选 %d 条，纳入直接相关 %d 条"
+                 % (len(alert_msgs), len(result.accepted)))
+        return block, result
+    except Exception as exc:
+        core.log("[warn] 告警参考群拉取/gate 失败: %s: %s" % (type(exc).__name__, exc))
+        try:
+            window = ahw.build_window(ALERT_REFERENCE_CHAT_ID, days=days, now=now)
+            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult(accepted=[], rejected=[], window=window)
+        except Exception:
+            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult()
 
 
 def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
@@ -324,8 +439,27 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
     atomic_text(chat_path, chat_text)
     core.log("[temp] 聊天记录已临时存储: %s (%d 字)" % (chat_path, len(chat_text)))
 
-    # 只用纯聊天记录（Copilot 摘要段已略去，OpenAPI 取不到该消息）
-    prompt = PROMPT_TPL.format(chat=chat_text, alert_reference_chat_id=ALERT_REFERENCE_CHAT_ID)
+    history_block = "（未启用本地历史工单召回）"
+    if history_mod:
+        try:
+            history_block = history_mod.build_block(chat_text, ticket=ticket, chat_id=chat_id)
+            core.log("[history] 历史工单候选: %s"
+                     % ("; ".join(x.split("｜")[0] for x in history_block.splitlines()
+                                  if x[:1].isdigit()) or "无"))
+        except Exception as exc:
+            core.log("[warn] 历史工单召回失败: %s" % type(exc).__name__)
+            history_block = "（历史工单召回失败，本次跳过）"
+
+    # 告警参考群由中央按窗口分页 + 本地 gate 后注入；提示词不做自由历史检索。
+    days = get_alert_history_days()
+    skill_policy = get_skill_execution_policy()
+    alert_block, alert_result = _fetch_alert_references(
+        runner, chat_id, chat_text, ticket, days, now=t0)
+
+    prompt = prompt_builder.build_prompt(
+        chat_text=chat_text, history_block=history_block, alert_block=alert_block,
+        alert_reference_chat_id=ALERT_REFERENCE_CHAT_ID, history_days=days,
+        skill_policy=skill_policy, model=args.model, ticket=ticket)
 
     if args.dry_run:
         print(prompt)
@@ -335,7 +469,8 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
     try:
         # 同一张工单复用同一个 doubao 会话；若上一次超时，只发续写指令，避免同一问题重复入会话。
         sid, timed_out = session_state(load_sessions().get(key))
-        active_prompt = TIMEOUT_CONTINUE_PROMPT if timed_out else prompt
+        active_prompt = (_timeout_continue_prompt(days, t0, alert_block)
+                         if timed_out else prompt)
         # Native 参数必须位于业务参数前；当前 CLI 不接受 -p 后再传 -C。
         cmd = [DOUBAO_BIN, "-C", core.BASE_DIR]
         if sid:
@@ -345,7 +480,7 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
                 "--permission-mode", "always_allow"]
         r = run_doubao(cmd, args.timeout, key)
     except FileNotFoundError:
-        core.log("[error] 找不到 doubao cli，请先安装或设置 DOUBAO_CLI_BIN")
+        core.log("[error] 找不到 doubao cli：请在 config.local.json 配置 doubao_cli_bin；DOUBAO_CLI_BIN 仅兼容 env 覆盖")
         return 3
     except subprocess.TimeoutExpired:
         core.log("[error] doubao cli 超时（%ds）" % args.timeout)
@@ -371,12 +506,32 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
         core.log("[error] doubao 上游错误，判为失败待重试: %s" % answer[:120].replace("\n", " "))
         return 7
 
+    # 告警引用硬 gate：落盘前只审告警段 / 标记行；ok=False 直接阻止摘要落盘，
+    # 不采用「只 strip 引用但保留依赖正文」的宽松方式。blocked 原因只记类别，不回显真实标识。
+    if ahw is not None:
+        if alert_result is None:
+            alert_result = ahw.ReferenceResult()
+        gate = ahw.gate_summary(answer, alert_result,
+                                alert_chat_id=ALERT_REFERENCE_CHAT_ID,
+                                section_heading="告警参考来源")
+        if not gate["ok"]:
+            reasons = sorted({str(b.get("reason", "unknown")) for b in gate["blocked"]})
+            core.log("[alert-gate] 摘要含未通过告警 gate 的引用，阻止落盘；原因类别: %s"
+                     % ",".join(reasons))
+            return 11
+
     summary_path = os.path.join(core.ONCALL_DIR, "%s_summary.md" % key)
     report_text = "# %s 值班号问题分析\n\n" % (chat_name or chat_id)
     if ticket:
         report_text += "- 工单: %s\n- 报告人: %s\n" % (ticket.get("ticket_title"), ticket.get("reporter_name"))
     report_text += "- 群: %s (%s)\n\n---\n\n%s\n" % (chat_name or "-", chat_id, answer)
     atomic_text(summary_path, report_text)
+
+    if history_mod:
+        try:
+            history_mod.register_insight(ticket, chat_id=chat_id, chat_text=chat_text)
+        except Exception:
+            pass
 
     print("")
     print("=" * 72)

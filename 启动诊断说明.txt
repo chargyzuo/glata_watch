@@ -1,0 +1,93 @@
+# 启动统一诊断与恢复 · 本轮实现说明
+
+## 1. 本轮改动文件（仅以下 4 个）
+
+- `start.sh`（改造）：参数解析、`--diagnose` 只读分支、预检门禁、已有 monitor 复用守卫。
+- `startup_diag.py`（新增）：分层诊断模块 `startup_diag`。
+- `test_startup_diag.py`（新增，本代理自带离线单测，19 项）。
+- `test_lark_auth.py`（仅夹具适配）：临时恢复沙盒补 `startup_diag.py` 委托桩，复用既有 `deploy_check.py` 授权链路；未改生产逻辑。
+
+未触碰保护/既有改动：`oncall_ai_summary.py`、`ticket_history.py`、`test_ticket_history.py`、`DEPLOY.md`、`watch_and_run.py`、`cdp_client.py`、`read_oncall_chat.py`（后三者为上一轮既有改动，本轮 patch 不含）。未 `git add/commit/push`。
+
+## 2. 入口接口
+
+### shell（`bash start.sh`）
+
+| 命令 | 含义 |
+| --- | --- |
+| `bash start.sh` | 默认 `--notify-mode off`：人工工单分析落盘，不 @ / 电话。 |
+| `bash start.sh -at` | `human`：先过 `ticket_notify --check`，watcher 以 `--notify-mode human` 启动。 |
+| `bash start.sh -at all` | `all`：含告警，`--notify-mode all`。 |
+| `bash start.sh --diagnose` | 只读完整诊断；已有 monitor / 活跃 AI 也不短路、不中断、不切浏览器模式、不启动 monitor。 |
+| `bash start.sh -h` / `--help` | 用法。 |
+
+环境旋钮（均可选，缺省值见下）：`GLATA_CDP_PORT`、`GLATA_CHROME_BIN`、`GLATA_CDP_PROFILE`、`GLATA_BROWSER_MODE`、`GLATA_HOME_URL`、`GLATA_INTERVAL`(2)、`GLATA_LOGIN_WAIT`(300s)、`GLATA_MODEL_HEALTH_TIMEOUT`(20s)、`GLATA_INFERENCE_HEALTH`(默认 0/关)、`GLATA_CONFIG_FILE`、`GLATA_BG`。
+
+### diag CLI（`startup_diag.py`，被 start.sh 调用，亦可独立只读运行）
+
+- `--preflight`：启动前预检。
+- `--diagnose`：只读完整诊断（不短路已有实例）。
+- `--auth-on-failure`：本人 OAuth 失败时委托既有 `deploy_check.recover_user_auth`。
+- `--recover-on-login`：浏览器会话失效时，仅交互 TTY 下同专用 profile 起 headed 有界等待回跳，成功后回 headless 复检。
+- `--notify-mode off|human|all`；`--json` 结构化输出。
+
+## 3. 退出码分类
+
+| 码 | 含义 | 处置边界 |
+| --- | --- | --- |
+| 0 | 就绪；或已有健康 monitor，明确「已在运行/不重复启动」 | 不重复 spawn、不停浏览器/AI。 |
+| 1 | 本机配置或缺硬依赖（python / websocket / lark-cli / Chrome / doubao 路径） | 给出缺失项与固定路径下一步；不改 ID、不升权限。 |
+| 2 | 本人 OAuth 身份或 Glata 会话可读失败 | 本人在本机终端完成独立 CLI 授权；不换机器人身份、不删去重 state。 |
+| 3 | doubao 登录或目标模型不可用 | 分层判定；目录可用不等于推理可用；不放大 AI 任务 420s 超时、不改默认模型。 |
+| 4 | 专用浏览器/CDP/profile 失效，或 DOM 未登录 | 非交互直接退 4；交互 TTY 才进入 headed 有界恢复。 |
+| 5 | 提醒前置缺失（human / all） | off 模式跳过；核对提醒机器人/通知会话配置。 |
+| 6 | 端口 / profile 归属或模式冲突 | 拒绝自动切模式；不把其他 profile 登录态复制到专用 profile。 |
+| 7 | headed 人工登录有界等待超时 | profile/state 保留，未启动 monitor；超时窗口由 `GLATA_LOGIN_WAIT` 控制。 |
+
+## 4. 检查顺序（门禁失败短路后续）
+
+config → deps → lark 身份/可读 → doubao 登录与目录 → 进程/归属冲突 → 浏览器会话 DOM → 提醒前置。
+
+- 已有 monitor 且非 diagnose：短路浏览器/提醒复检，退出 0 复用。
+- 活跃 `oncall_ai_summary` 子进程仅记 warn，保留并行，不中断、不回放旧单、不拨测试电话。
+- 浏览器会话以真实 DOM 正文标记判定（接待页 / 扫码页），不按 URL 含 login、不按静态二维码定性；无 Glata 标签页时只 warn，不判定未登录。
+
+## 5. 模型健康分层（不污染会话）
+
+- L1 `auth status --verify`：只读登录态。
+- L2 `model list`：只读目标模型目录；不接受 `--model` 写入、不 resume 会话。
+- L3 真实推理探测默认关闭（`GLATA_INFERENCE_HEALTH=1` 才启用）：临时 `-C` 隔离目录、20s 有界调用；不写默认身份/模型。
+- 报告附最近本地 AI 超时记录（`.ai_sessions.json` / `.watch_state.json`，含时间与状态），原因以 AI 日志 `[error]` 为准。
+- 目录成功不等同模型服务成功；运行期单次 420s 超时仍可能出现，诊断有界且不放大该超时。
+
+## 6. 覆盖 / 不覆盖
+
+### 已覆盖（离线单测 + 隔离管线 + 真实入口）
+
+- 退出分类、配置/依赖失败、身份不一致/缺 messages、模型目录缺失/超时/最近失败记录。
+- CDP 下线、profile 归属未知、无 Glata 标签页、登录 DOM、接待 DOM、未知正文、页面枚举异常。
+- off 跳过提醒、human 权限失败；门禁顺序与短路；活跃 AI 保留为 warn。
+- 非 TTY 拒绝 headed 恢复；有界等待超时退出 7；回跳后回 headless 复检通过。
+- 已有 monitor 短路复用；`--diagnose` 直通；shell 参数解析与无效参数退出 2。
+- 真实 `bash start.sh --diagnose`（非 TTY）有界完整退出；真实已有 monitor 复用不重复启动。
+
+### 不覆盖 / 不在本轮范围
+
+- 不自动完成本人扫码/SSO；交互恢复仅在 TTY 触发，后台非 TTY 由 `recover_user_auth` 独立守卫直接退 4，不发起登录。
+- 不修改用户默认模型、不改 420s AI 超时、不清理去重 state / 历史工单 / 陈旧 pending。
+- 不导航真实浏览器发推理提示词；L3 探测默认关。
+- `test_startup_entry.py` 归验证代理所有，本轮未改；其矩阵由独立代理对齐。
+- 未编写 DEPLOY.md / README 教程章节（飞书源由另一代理维护）。
+
+## 7. 状态安全与真实入口结果
+
+- 实时保留：真实 monitor（`watch_and_run.py --interval 2 --notify-mode off`）全程未中断；本轮测试残留的临时 `fakebin` watcher 仅在确认 `/var/folders/.../fakebin` 临时路径后清理，未触碰真实进程。
+- 未回放旧单、未拨测试电话、未删 state、未推送提交。
+- 真实 `bash start.sh --diagnose`：退出 0；配置/依赖/身份可读 OK；模型登录与目录通过、推理未探测（warn）；活跃 AI 记 warn 保留；浏览器接待页 DOM 已渲染（headless）；提醒前置 off 跳过。
+- 真实 `bash start.sh`（已有 monitor）：退出 0，输出「监控已在运行 … 无需重复启动」，PID 前后一致，未二次 spawn、未弹窗。
+- 全量回归：`.venv/bin/python -m unittest discover -s . -p "test_*.py"`，188 项全部通过。
+- 独立 PTY 恢复场景（headed 回跳 / 超时保留 profile）由隔离管线桩覆盖；真实人工扫码交接需在本机 TTY 执行。
+
+## 8. 夹具适配说明（test_lark_auth.py）
+
+第二阶段沙盒原本只复制 `deploy_check.py`/`cdp_client.py`/`watch_and_run.py`；本轮 start.sh 预检改走 `startup_diag.py`，故夹具补一个零业务逻辑的 `startup_diag.py` 桩：把 `--preflight --auth-on-failure` 转交给同目录已复制的 `deploy_check.py`，沿用既有扫码恢复与授权保存断言。生产环境不存在该桩。

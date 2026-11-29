@@ -1,0 +1,205 @@
+chat_id 反复失败排查与修复说明（2026-11-24）
+============================================
+
+一、根因
+--------
+两次「工单页未取到 chat_id」都不是权威的「工单无值班号会话」。真实根因是专用调试浏览器
+里的 Glata 网页登录态过期：工单详情页被弹回飞书账号扫码登录页，字段读不到，主循环按定位
+失败每 300s 重试。lark-cli 的 OpenAPI 本人授权正常（卡片/消息轮询成功），两者凭据独立。
+
+证据（只读核查，未触达工单/电话）：
+- oncall 日志：工单 52269457（11:31:14）、52285442（11:33:21）均为「工单页需要重新登录
+  Glata」；watch 日志对应 pending 第 1 次 / 第 4 次，300s 后重试。
+- CDP 9222 唯一 page 停在飞书扫码登录页，正文 QR 登录文案。
+- 同日 52285388 / 52231397 / 52245392 同为登录原因，耗尽 6 次预算后 giveup 入 seen。
+
+二、分类原则
+------------
+只有页面已登录、且出现经确认的明确无会话标记（或告警表单类型）才允许跳过。
+授权失效、页面加载失败、字段解析未就绪一律按失败重试，不得当成「确无会话」跳过。
+关闭/结束状态本身不能替代无会话结论；no_session 不由 parse_fields 自行推导。
+
+三、修改文件与行号（代码留在项目，未提交、未推送）
+--------------------------------------------------
+cdp_client.py
+- :32 GlataLoginRequired（授权失效）；:39 GlataPageUnavailable（加载失败）；
+  :43 GlataFieldsNotReady（解析未就绪），均继承 RuntimeError，兼容既有捕获。
+- 关闭标签解析：:245 CLOSURE_PATS（取值只在同行或紧接下一行，不跨空行）；:252 坏词表；
+  :259 _clean_closure 过滤撞字段名/类型词的空标签；:300-302 关闭态计算不变。
+- read_ticket :322：浏览器未启动 :332、无可用页面 :340；登录页 3 次命中 :359、超时仍在
+  登录页 :392；明确无会话标记分支 :381/:393；页面空白超时 :400 抛加载失败；其余超时
+  :401 抛 FieldsNotReady。撤销「closed 且无 chat_id 即 no_session」的提前返回。
+
+read_oncall_chat.py
+- 分类常量 :396-398；ticket_failure() :403；ticket_info :458。
+- 登录失效登记 :484；加载失败登记 :488；解析未就绪登记 :492；模块导入失败 :478、
+  未知异常 :496 归加载失败；成功/告警/明确无会话清失败登记 :499。
+- :510 只认 explicit_no_session 明确标记；关闭/结束但无会话号不替代该结论，按解析未就绪
+  返回 None 重试（:517 登记）；告警明确跳过保留。
+
+watch_and_run.py
+- locate_group :105；明确无会话分支 :127-133（条件为 explicit_no_session/no_session，
+  不再用 closed 推断）；失败原因挂 info :149。
+- 重试过滤 :262-268：登录失败条目不受 6 次定位预算上限约束。
+- 明确无会话跳过分支 :316-320（入 seen、不重试、不调 AI）。
+- 失败分流 :328-363：
+  * login_required：单独 auth_retry 计数 :340-347，不增长 retry、不 giveup、不入 seen，
+    300s 后继续重试；日志 [auth] 认证等待第 N 次（不计入定位预算）。
+  * 加载/解析失败：保留原 6 次预算，retry 递增，第 6 次 :353 判 giveup 入seen，
+    其余 :356-362 入 pending 重试。
+
+新增测试 test_ticket_resolve.py（25 个用例）。
+
+四、no_session 判定现状与负向用例
+--------------------------------
+当前可忽略（跳过）的条件：
+- 告警：Form Type 匹配 Alert/告警（alert_only），原有逻辑保留。
+- 明确标记：页面经确认的 explicit_no_session；该字段目前没有真实 DOM 样本来源，
+  parse_fields 不推导，分支仅为未来确认后的明确标记预留。
+
+样本与覆盖限制（据实说明，不宣称全面无号检测已完成）：
+- 非告警、无值班号会话编号的真实 DOM 样本为 0；登录态不可读，未采集到该类页面。
+- 当前网页层面能被确证并跳过的只有 Alert 告警；其余「无号」一律按未就绪重试，
+  不存在可落地的非告警无会话判定。
+
+已补四类负向用例（均不跳过、按失败重试）：
+- 空关闭标签：Closure Type 后空行接 Form Type/Service Ticket，不抓成 closure_type、
+  不置 closed。
+- 开放排队：无会话号、无结束时间，FieldsNotReady。
+- 旧结束 + 新转人工：旧 conversation ended at 与新一轮转人工/会话号同页，成功分支保留
+  chat_id，不打 no_session。
+- 部分 DOM：字段不全，FieldsNotReady。
+
+保留既有 closed 且有 chat_id 的行为：历史会话号仍返回，watch 侧按 closed 跳过收尾，
+汇总脚本相关逻辑未改。
+
+五、登录失败预算分流（R1）
+--------------------------
+- 登录失败是外部依赖，不计入定位重试预算；不写 seen、不 giveup；pending 单独存 auth_retry。
+- 登录恢复后下一轮正常读取，成功即转后台分析；pending 条目转为 running 态，auth_retry 清除。
+- 普通加载/解析失败仍按原 6 次预算处理；登录转解析后 auth_retry 清除、retry 从原值继续。
+- 未直接改写运行中的 state 文件，也未给历史 seen 条目补发。
+
+六、测试结果
+------------
+命令：.venv/bin/python -m unittest discover -s . -p "test_*.py"
+结果：Ran 110 tests，OK（基线 85 + 本次 25）。
+覆盖：三类失败可重试；明确标记可跳过；空标签/开放排队/旧结束新转人工/部分 DOM 不跳过；
+登录失败超预算上限仍不丢单；多轮登录不 giveup；恢复后正常转 AI；解析失败 6 次 giveup；
+登录转解析计数器交接。
+patch 在 HEAD 干净副本 git apply --check 通过；不含密钥、真实标识、状态数据、登录参数。
+
+七、登录状态与人工事项（历史记录，最终状态见第十一节）
+------------------------------------------------------
+注意：本节与第八节是 2026-11-24 12:38 之前的旧态记录，已被第十一节的恢复事实
+取代，不要据此判断当前状态。早先采集的静态二维码截图与短期 stateful 链接均已过期
+作废，无需再扫、无需再操作；如未来再次登录失效，以当时专用窗口内的新码为准。
+
+- 已写入历史 seen 的失败工单不会自动补发，需登录恢复后人工确认是否补跑。
+- 当时核验方未提交或推送代码。
+
+八、本轮运行状态核验（2026-11-24 12:38，只读；历史记录，最终状态见第十一节）
+-------------------------------------------------------------------------
+- 监控进程：原 PID 75681（10:16:23 启动，修复代码落地前的旧代码）已退出；
+  12:33:03 由外部终端（bash → console.py）拉起新进程 PID 81391，原参数
+  watch_and_run.py --interval 2 --notify-mode off。本次核验方未执行重启、
+  未切 headed、未停浏览器。新进程读取磁盘上的修复代码。
+- 新分流实测（12:37:52 重启后首次工单重试）：watch 日志输出
+  「[auth] 工单页登录态失效，认证等待第 1 次（不计入定位预算），300s 后重试」；
+  oncall 日志标注 [登录态失效]。pending 该条目 retry 仍为 5（未递增到 6），
+  落账 auth_retry=1、fail_reason=login_required；未 giveup、未入 seen。
+  即登录失败独立计数分流在新进程上已观察到生效；恢复续跑行为尚待登录恢复后验证。
+- 专用浏览器：PID 75535，headless=new，profile ~/.glata_cdp_profile，CDP 9222；
+  唯一 page 仍在飞书扫码页（标题 Feishu - Log in），专用 profile 未恢复登录。
+- 排空状态：tasks 13 条全部 done；无 oncall_ai_summary 进程；pending 2 条
+  （1 条 2026-11-11 旧条目 retry 1；1 条 12:12 retry 5 / auth_retry 1）；seen 198。
+- 本轮失败：lark-cli OpenAPI 轮询正常；工单页读取仍 login_required，
+  旧进程末次失败 12:32:43，新进程首重试 12:37:52 仍为登录态失效。
+- 处置：专用未登录，不满足由核验方重启的条件；未导航工单、未跑 AI/发消息/电话；
+  未从普通 profile 复制 cookies/凭证；状态文件由新进程按既有结构重写，
+  未清去重、未补发历史 seen。
+- 历史工单：当时尚不能真实重验内容——未登录状态下访问只会被登录跳转；不把空值当
+  无号。已入 seen 的工单不回放、不补发。
+- 旧扫码要求（历史）：当时要求用手机扫描专用 profile 页面二维码；只在普通浏览器
+  点稳定入口不会写入该专用 profile。该旧静态码与链接已过期作废，相关操作建议
+  不再适用，最终恢复状态以第十一节为准。
+
+九、明确未纳入本次范围
+----------------------
+- 仅缺转人工时间、chat_id 可读的字段不全路径。
+- 正文兜底 oc_ 误抓其他群号风险。
+- pending 陈旧条目按年龄/翻页失效清理。
+- 受保护未改文件：oncall_ai_summary.py、ticket_history.py、test_ticket_history.py、
+  DEPLOY.md（本机既有改动原样保留）。
+
+十、交付物（项目路径与文件名）
+----------------------------
+项目根目录：/Users/bytedance/glata_watch/
+- chat_id修复.patch（3 改 1 新增：cdp_client.py、read_oncall_chat.py、watch_and_run.py、
+  test_ticket_resolve.py；不含保护文件/密钥/状态数据/登录参数）
+- 修复说明.txt（本文件）
+
+旧二维码截图与短期 stateful 链接均已过期作废，仅作历史证据留存，不入仓库；
+不含敏感参数的部分才进入 patch。
+
+十一、登录恢复、headed 交接与回切核验（2026-11-24 13:57–14:01）
+--------------------------------------------------------------
+本节为最终状态校正；第七、八节记录的是 12:38 之前的旧态，已被本节事实取代。
+
+交接前排空复核：tasks 13 条全部 done；无 oncall_ai_summary 进程；无在途工单读取；
+无 GLATA_* 环境变量覆盖。处置顺序（未清 cookies/凭证、未动业务 state）：
+- bash stop.sh 仅暂停 monitor（未用 --all）；旧 headless 专用浏览器 PID 75535 经
+  cdp_client.py --stop-browser 关闭，profile ~/.glata_cdp_profile 与登录数据保留。
+- 同一 user-data-dir、CDP 9222 以 headed 模式起窗口 PID 36406（无 --headless）。
+  初到窗口仍为飞书扫码页，二维码已被过期遮罩（Refresh QR Code 覆盖层）；
+  之后页面自行落到 Glata 接待页，代理未输入账号密码、未代为完成身份确认。
+
+接待页真实渲染证据（不以 URL 是否含 login 判定）：
+- URL /ens/engineer/reception，标题 Glata；左侧渲染工单计数 All Tickets 999、
+  To be Picked Up 1、Processing 36；导航 Service Desk / Chat / AI Insights 可见；
+  左上角本人头像已渲染；document.cookie 长度 1418；无账号选择/授权确认/回跳按钮
+  残留，工单列表与表单字段已渲染，未被登录页拦截。
+- 证据截图：artifacts/glata-headed-reception.png。
+
+只读工单复验（headless 回切后同 profile 再次抽读，结果一致）：
+- 52269491：取到 chat_id（oc_f04…4541）与转人工时间 2026-11-24 11:59:12，
+  Form Type Service Request，closed=false。
+- 52269457：取到 chat_id（oc_a057…3786）与转人工时间 11:17:42，
+  Service Request，closed=false；早先失败确为登录拦截。
+- 52285442：Form Type=Alert，走告警跳过分支，无值班号群属确证结论，非加载错误。
+
+回切 headless 与 monitor 恢复：
+- headed 窗口关闭后，同 profile/9222 回起 headless=new，PID 39882；抽读 52269491
+  字段一致，会话 cookie 随 profile 保留生效（未从普通 Chrome profile 复制 cookies）。
+- 按原参数恢复 monitor：PID 40681，命令 watch_and_run.py --interval 2
+  --notify-mode off；启动前 project_config 与 deploy_check 预检通过。
+- 14:00:36 watch 日志：52269491 工单页直取 chat_id，oncall 解析成功，转入后台
+  AI 分析（AI 子进程 PID 40720，拉取 39 条聊天记录）；本轮日志未再出现
+  login_required / [auth] 分流。
+- pending 该条目成功读取后 retry/auth_retry/fail_reason 已清除；2026-11-11 陈旧
+  条目仍保留在 pending，未做自动清理（属既有未纳入范围）。
+
+AI 收尾与外发观察（只读，未长等、未杀进程、未回放）：
+- AI 子进程已于 14:07:42 结束：日志「doubao cli 超时（420s）」，无汇总落盘，
+  仅留下临时聊天记录文件；watch 14:07:44 按分析失败 6 次预算记 giveup，该工单
+  消息 key 入 seen（seen 199）。这是独立的 AI/上游超时问题，与 chat_id/登录恢复
+  无关——工单页字段在此之前已实读成功，不能把该 AI giveup 混同为登录或取号失败。
+- 代码边界：oncall_ai_summary.py 只把分析结果写入本地 oncall_chats/<key>_summary.md
+  并打印到日志，脚本本身不向群内发消息；@本人、电话加急由 ticket_notify 负责。
+  notify-mode off 仅关闭提醒/@/电话加急，不禁止正常 AI 分析；分析完成后仍会产出
+  本地汇总文件，不能把 off 理解为「分析输出一律不产生」。本轮日志未见 @本人或电话
+  加急动作。
+- 历史 seen 三单（52285388 / 52231397 / 52245392）未回放、未补发：14:00 之后
+  watch 日志未再出现这三单；52269457、52285442 为本代理通过 CDP 的只读抽读，
+  不属于 monitor 回放，也未写入 seen。
+
+边界与未做事项：
+- 未登录他人账号；未从普通 profile 复制 cookies/凭证；未清凭证或业务 state；
+  未触发 @本人或电话加急（notify-mode off 未实例化 notifier）；未 git 提交或推送。
+- headed 窗口最终状态为已登录接待页；回切后无前台窗口遗留，浏览器仍为后台 headless。
+- 会话恢复原因记为未知，不臆测：cookie 时间线显示 feishu session/session_list/
+  sl_session 于 13:57:36 新建（headed 窗口 13:57:26 打开之后），glata amuserid
+  13:58:05 写入；代理侧无输入账号密码、无选择账号/授权确认的记录。现有只读证据
+  无法区分是本人在窗口内完成确认，还是更早扫码的延迟 OAuth 回跳在本窗口补全。
+  可确证的只是同一专用 profile 后续详情页字段可读；普通 profile 登录态不能替代
+  本 profile。

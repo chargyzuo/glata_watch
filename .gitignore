@@ -34,3 +34,5 @@ fetch_glata_messages.sh
 .last_result.json
 .svc_index.json
 *.internal.local.md
+# 本地只读预览页生成产物（仅忽略该 HTML，不影响其他正常脚本）
+prompt_preview.html

@@ -1,0 +1,675 @@
+diff --git a/cdp_client.py b/cdp_client.py
+index 583dd09..5cba2c0 100644
+--- a/cdp_client.py
++++ b/cdp_client.py
+@@ -29,6 +29,21 @@ DETAIL_URL = "https://glata.bytedance.com/ens/engineer/serviceTicket/detail/%s"
+ BASE = "http://127.0.0.1:%d" % CDP_PORT
+ 
+ 
++class GlataLoginRequired(RuntimeError):
++    """工单页跳回扫码登录：专用浏览器的网页登录态失效（授权失败）。
++
++    属可重试故障：登录恢复前不能当成「工单确无值班号会话」跳过。
++    """
++
++
++class GlataPageUnavailable(RuntimeError):
++    """浏览器/标签页/导航不可用或页面空白（加载失败）。属可重试故障。"""
++
++
++class GlataFieldsNotReady(RuntimeError):
++    """页面已加载但权威字段未就绪或无法解析（解析/渲染失败）。属可重试故障。"""
++
++
+ def _gj(path, timeout=5):
+     with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
+         return json.loads(r.read().decode("utf-8"))
+@@ -228,9 +243,29 @@ SESSION_END_PATS = [
+     r"会话结束时间\s*\n?\s*(\d{4}-\d{2}-\d{2})\s*\n?\s*(\d{2}:\d{2}:\d{2})",
+ ]
+ CLOSURE_PATS = [
+-    r"Closure Type\s*\n\s*([A-Za-z][A-Za-z \-]{0,20})",
+-    r"关闭类型\s*\n\s*([^\n]{1,20})",
++    # 取值只在同行或紧接的下一行；不跨空行，避免把后面的 Form Type 等字段名误抓成关闭类型
++    r"Closure Type[ \t]*[:：]?[ \t]*([A-Za-z][A-Za-z \-]{0,20})",
++    r"Closure Type[ \t]*\n[ \t]*([A-Za-z][A-Za-z \-]{0,20})",
++    r"关闭类型[ \t]*[:：]?[ \t]*([^\n]{1,20})",
+ ]
++# 关闭类型取值若撞上这些字段名/类型词，视为空标签，不认定为已关闭
++_CLOSURE_BAD_WORDS = (
++    "form type", "requester", "transfer", "helpdesk", "closure", "session",
++    "service ticket", "request", "alert", "chat", "type",
++    "表单", "报告人", "转人工", "会话", "关闭", "值班号", "工单", "类型",
++)
++
++
++def _clean_closure(value):
++    if not value:
++        return None
++    v = value.strip()
++    if not v:
++        return None
++    low = v.lower()
++    if low in _CLOSURE_BAD_WORDS or any(low.startswith(w) for w in _CLOSURE_BAD_WORDS):
++        return None
++    return v
+ REQUESTER_PATS = [
+     r"Requester\s*\n\s*([^\n]{1,60})",
+     r"报告人\s*\n\s*([^\n]{1,60})",
+@@ -262,8 +297,8 @@ def parse_fields(text):
+     out["session_end_time"] = ("%s %s" % se) if se else None
+ 
+     # 工单是否已结束：结束后值班号群会被关闭，再拉聊天记录必然 230002
+-    ct = _first(CLOSURE_PATS, text)
+-    out["closure_type"] = ct.strip() if ct else None
++    ct = _clean_closure(_first(CLOSURE_PATS, text))
++    out["closure_type"] = ct
+     out["closed"] = bool(out["closure_type"] or out["session_end_time"])
+ 
+     m = re.search(r"(IT-\d{6,})", text)
+@@ -285,9 +320,16 @@ def parse_fields(text):
+ 
+ 
+ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
+-    """打开工单详情页并抽取字段。返回 dict；失败抛 RuntimeError。"""
++    """打开工单详情页并抽取字段。返回 dict；失败抛对应分类异常。
++
++    故障分类（均属可重试，不能当成「工单确无值班号会话」跳过）：
++      - GlataLoginRequired   工单页跳回扫码登录（网页授权失效），需本人重新登录；
++      - GlataPageUnavailable 浏览器/标签/导航不可用或页面空白（加载失败）；
++      - GlataFieldsNotReady  页面已加载但权威字段未就绪/无法解析（解析失败）。
++    no_session 只来自页面经确认的明确标记，不由关闭/结束状态自行推导。
++    """
+     if not ensure_chrome():
+-        raise RuntimeError("调试浏览器未启动，且自动拉起失败（检查 Chrome 路径/端口 %d）" % CDP_PORT)
++        raise GlataPageUnavailable("调试浏览器未启动，且自动拉起失败（检查 Chrome 路径/端口 %d）" % CDP_PORT)
+ 
+     page = _pick_page()
+     if not page:
+@@ -295,7 +337,7 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
+         _open_page(DETAIL_URL % str(ticket_no))
+         page = _pick_page()
+     if not page:
+-        raise RuntimeError("调试浏览器里没有可用页面，自动新建 tab 也失败")
++        raise GlataPageUnavailable("调试浏览器里没有可用页面，自动新建 tab 也失败")
+ 
+     conn = _Conn(page["webSocketDebuggerUrl"])
+     try:
+@@ -314,7 +356,7 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
+             if f.get("_login_page") and not f.get("chat_id"):
+                 login_hits += 1
+                 if login_hits >= 3:
+-                    raise RuntimeError(login_help())
++                    raise GlataLoginRequired(login_help())
+                 continue
+             login_hits = 0
+             # 告警工单（Form Type=Alert）没有值班号群，等 chat_id 只会白等 30 秒
+@@ -334,12 +376,30 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
+                     sys.stderr.write("[ticket] %s chat_id=%s transfer=%s\n"
+                                      % (ticket_no, f["chat_id"], f["transfer_time"]))
+                 return f
++            # 仅接受页面经确认的明确无会话标记；该字段不由 parse_fields 自行推导。
++            # 关闭/结束但无会话号、或字段不全，都落到下面的 FieldsNotReady 重试。
++            if f.get("explicit_no_session"):
++                f["ticket_no"] = str(ticket_no)
++                f["url"] = target
++                f["no_session"] = True
++                f.pop("_login_page", None)
++                if verbose:
++                    sys.stderr.write("[ticket] %s 页面明确标记无活跃值班号会话\n" % ticket_no)
++                return f
+ 
+         f = parse_fields(text)
+         if f.get("_login_page"):
+-            raise RuntimeError(login_help())
+-        raise RuntimeError("页面字段未就绪（%ss 超时，页面长度 %d）：%s"
+-                           % (timeout, len(text), target))
++            raise GlataLoginRequired(login_help())
++        if f.get("explicit_no_session"):
++            f["ticket_no"] = str(ticket_no)
++            f["url"] = target
++            f["no_session"] = True
++            f.pop("_login_page", None)
++            return f
++        if not text.strip():
++            raise GlataPageUnavailable("页面空白（%ss 超时，导航未完成）：%s" % (timeout, target))
++        raise GlataFieldsNotReady("页面字段未就绪（%ss 超时，页面长度 %d）：%s"
++                                  % (timeout, len(text), target))
+     finally:
+         conn.close()
+ 
+diff --git a/read_oncall_chat.py b/read_oncall_chat.py
+index 112f9f4..3816886 100644
+--- a/read_oncall_chat.py
++++ b/read_oncall_chat.py
+@@ -392,6 +392,26 @@ def position(m):
+ 
+ _ticket_cache = None
+ 
++# 工单页读取失败分类：三类都按失败/重试处理，不能当成「确无值班号会话」跳过。
++TICKET_FAIL_LOGIN = "login_required"        # 网页登录态失效（授权失败）
++TICKET_FAIL_LOAD = "page_unavailable"       # 浏览器/导航/页面空白（加载失败）
++TICKET_FAIL_PARSE = "fields_not_ready"      # 页面已加载但字段未就绪（解析失败）
++
++_recent_ticket_failure = {}
++
++
++def ticket_failure(ticket_no):
++    """最近一次工单页读取失败的分类：{"reason", "detail"}；成功后清空。"""
++    return _recent_ticket_failure.get(str(ticket_no))
++
++
++def _record_ticket_failure(ticket_no, reason, detail):
++    _recent_ticket_failure[str(ticket_no)] = {"reason": reason, "detail": str(detail)}
++
++
++def _clear_ticket_failure(ticket_no):
++    _recent_ticket_failure.pop(str(ticket_no), None)
++
+ 
+ def _load_ticket_cache():
+     global _ticket_cache
+@@ -439,7 +459,8 @@ def ticket_info(ticket_no, force=False):
+     """用工单号打开 Glata 工单页，取权威字段：值班号会话编号 + 转人工时间。
+ 
+     读页面依赖一个已登录的调试浏览器（cdp_client，登录一次长期复用）。
+-    命中缓存时不碰浏览器；读不到返回 None，由调用方按定位失败处理。
++    命中缓存时不碰浏览器；授权/加载/解析失败返回 None 并记录分类，由调用方按
++    定位失败处理并重试；只有告警或页面经确认的明确无会话标记才返回元数据。
+     """
+     if not ticket_no:
+         return None
+@@ -449,17 +470,33 @@ def ticket_info(ticket_no, force=False):
+         # 旧版缓存没有 closed 字段，命中也要重读一次，避免用过期结构
+         if (time.time() - hit.get("fetched_at", 0) < TICKET_CACHE_TTL
+                 and "closed" in hit):
++            _clear_ticket_failure(ticket_no)
+             return hit
+     try:
+         import cdp_client
+     except Exception as e:
++        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
+         log("[ticket] cdp_client 不可用: %s" % e)
+         return None
+     try:
+         meta = cdp_client.read_ticket(ticket_no)
++    except cdp_client.GlataLoginRequired as e:
++        _record_ticket_failure(ticket_no, TICKET_FAIL_LOGIN, e)
++        log("[ticket] 读工单页失败 %s [登录态失效]: %s" % (ticket_no, e))
++        return None
++    except cdp_client.GlataPageUnavailable as e:
++        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
++        log("[ticket] 读工单页失败 %s [页面加载失败]: %s" % (ticket_no, e))
++        return None
++    except cdp_client.GlataFieldsNotReady as e:
++        _record_ticket_failure(ticket_no, TICKET_FAIL_PARSE, e)
++        log("[ticket] 读工单页失败 %s [字段未就绪]: %s" % (ticket_no, e))
++        return None
+     except Exception as e:
+-        log("[ticket] 读工单页失败 %s: %s" % (ticket_no, e))
++        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
++        log("[ticket] 读工单页失败 %s [未知加载异常]: %s" % (ticket_no, e))
+         return None
++    _clear_ticket_failure(ticket_no)
+     ft = (meta.get("form_type") or "").strip()
+     if ft and re.match(r"^(Alert|告警)$", ft, re.I):
+         meta["fetched_at"] = time.time()
+@@ -469,6 +506,15 @@ def ticket_info(ticket_no, force=False):
+         log("[skip] %s 是告警工单（Form Type=%s），无需值班号记录" % (ticket_no, ft))
+         return meta
+     if not meta.get("chat_id"):
++        # 只认页面经确认的明确无会话标记；关闭/结束状态不能替代该结论，否则按解析未就绪重试。
++        if meta.get("explicit_no_session"):
++            meta["no_session"] = True
++            meta["fetched_at"] = time.time()
++            cache[str(ticket_no)] = meta
++            _save_ticket_cache()
++            log("[ticket] %s 页面明确标记无活跃值班号会话" % ticket_no)
++            return meta
++        _record_ticket_failure(ticket_no, TICKET_FAIL_PARSE, "工单页未给出会话编号")
+         log("[ticket] 工单页未给出会话编号: %s" % ticket_no)
+         return None
+     meta["fetched_at"] = time.time()
+diff --git a/watch_and_run.py b/watch_and_run.py
+index d5e2d61..2e2715e 100644
+--- a/watch_and_run.py
++++ b/watch_and_run.py
+@@ -103,9 +103,15 @@ def fetch_cards(runner, page_size=50, notifier=None):
+ # ---------- 定位值班号 ----------
+ 
+ def locate_group(runner, card, cache):
+-    """返回 (group, cache, info, reason)；group 为 None 表示定位失败。
++    """返回 (group, cache, info, reason)；group 为 None 表示定位失败或可忽略。
+ 
+     唯一路径：卡片工单号 -> 工单页权威 chat_id / 转人工时间，不猜群名。
++    reason 分类：
++      - ticket_page       工单页取到值班号会话；
++      - alert_ticket      告警工单，确无值班号，可忽略；
++      - resolved_no_session 页面经确认的明确无会话标记，可忽略；
++      - no_ticket_no      卡片缺工单号，可忽略；
++      - ticket_page_failed 授权/加载/解析失败，必须重试，不可跳过。
+     """
+     info = core.parse_card(card.get("content", ""), card.get("mentions") or [])
+ 
+@@ -118,6 +124,13 @@ def locate_group(runner, card, cache):
+                         alert_only=bool(tmeta.get("alert_only")))
+         if tmeta and tmeta.get("alert_only"):
+             return None, cache, info, "alert_ticket"
++        if tmeta and (tmeta.get("explicit_no_session") or tmeta.get("no_session")) \
++                and not tmeta.get("chat_id"):
++            info["transfer_time"] = tmeta.get("transfer_time")
++            info["session_end_time"] = tmeta.get("session_end_time")
++            info["closed"] = bool(tmeta.get("closed"))
++            info["closure_type"] = tmeta.get("closure_type")
++            return None, cache, info, "resolved_no_session"
+         if tmeta and tmeta.get("chat_id"):
+             info["transfer_time"] = tmeta.get("transfer_time")
+             info["session_end_time"] = tmeta.get("session_end_time")
+@@ -132,6 +145,8 @@ def locate_group(runner, card, cache):
+     rname, rid = info.get("reporter_name"), info.get("reporter_open_id")
+     if not tno:
+         return None, cache, info, "no_ticket_no"
++    failure = core.ticket_failure(tno) or {}
++    info["ticket_fail_reason"] = failure.get("reason")
+     return None, cache, info, "ticket_page_failed"
+ 
+ 
+@@ -245,9 +260,11 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+     # 之前待定（Glata 还没拉进群）的卡片，到重试时间才重新尝试；正在后台跑的不重投
+     now = time.time()
+     retry_ids = [k for k, v in state["pending"].items()
+-                 if v.get("retry", 0) < RETRY_MAX
+-                 and v.get("state") != "running"
++                 if v.get("state") != "running"
+                  and v.get("next_retry", 0) <= now
++                 # 登录失效属外部依赖，单独计数，不受定位预算上限约束
++                 and (v.get("fail_reason") == core.TICKET_FAIL_LOGIN
++                      or v.get("retry", 0) < RETRY_MAX)
+                  and k not in jobs]
+     retry_cards = [c for c in cards if c.get("message_id") in retry_ids]
+     by_id = {}
+@@ -296,6 +313,13 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+                 state["pending"].pop(mid, None)
+                 save_state(state)
+                 continue
++            if err == "resolved_no_session":
++                log("[skip] %s 页面明确标记无活跃值班号会话，不重试"
++                    % info.get("ticket_no"))
++                state["seen"].append(mid)
++                state["pending"].pop(mid, None)
++                save_state(state)
++                continue
+             if group and info.get("closed"):
+                 log("[skip] %s 工单已结束（%s），值班号群已关闭，不再拉取"
+                     % (info.get("ticket_no"), info.get("closure_type") or "-"))
+@@ -304,16 +328,38 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
+                 save_state(state)
+                 continue
+             if not group:
+-                n = state["pending"].get(mid, {}).get("retry", 0) + 1
+-                if n >= RETRY_MAX:
+-                    log("[giveup] %s 重试 %d 次仍读不到工单页 chat_id，放弃" % (mid, RETRY_MAX))
+-                    state["seen"].append(mid)
+-                    state["pending"].pop(mid, None)
++                prev = state["pending"].get(mid, {})
++                reason = info.get("ticket_fail_reason")
++                reason_labels = {
++                    core.TICKET_FAIL_LOAD: "工单页加载失败",
++                    core.TICKET_FAIL_PARSE: "工单页字段未就绪",
++                }
++                if reason == core.TICKET_FAIL_LOGIN:
++                    # 授权失效是外部登录态问题，不是工单本身无会话：单独认证计数，
++                    # 不增长定位预算、不 giveup、不入 seen；登录恢复后随下一轮正常重试。
++                    auth_n = prev.get("auth_retry", 0) + 1
++                    state["pending"][mid] = {
++                        "retry": prev.get("retry", 0),
++                        "auth_retry": auth_n,
++                        "at": card.get("create_time"),
++                        "next_retry": time.time() + RETRY_GAP,
++                        "fail_reason": reason,
++                    }
++                    log("[auth] 工单页登录态失效，认证等待第 %d 次（不计入定位预算），%ds 后重试"
++                        % (auth_n, RETRY_GAP))
+                 else:
+-                    state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
+-                                             "next_retry": time.time() + RETRY_GAP}
+-                    log("[pending] 工单页未取到 chat_id，第 %d 次，%ds 后重试"
+-                        % (n, RETRY_GAP))
++                    n = prev.get("retry", 0) + 1
++                    label = reason_labels.get(reason, "工单页未取到 chat_id")
++                    if n >= RETRY_MAX:
++                        log("[giveup] %s 重试 %d 次仍读不到工单页（%s），放弃"
++                            % (mid, RETRY_MAX, label))
++                        state["seen"].append(mid)
++                        state["pending"].pop(mid, None)
++                    else:
++                        state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
++                                                 "next_retry": time.time() + RETRY_GAP,
++                                                 "fail_reason": reason}
++                        log("[pending] %s，第 %d 次，%ds 后重试" % (label, n, RETRY_GAP))
+                 save_state(state)
+                 continue
+ 
+diff --git a/test_ticket_resolve.py b/test_ticket_resolve.py
+new file mode 100644
+index 0000000..0474bef
+--- /dev/null
++++ b/test_ticket_resolve.py
+@@ -0,0 +1,317 @@
++#!/usr/bin/env python3
++"""工单页 chat_id 定位分类离线回归。
++
++覆盖：
++  - 授权失效 / 加载失败 / 字段未就绪 三类故障都必须按失败重试，不得跳过；
++  - 只有页面经确认的明确无会话标记（或告警）才可忽略，关闭/结束状态不自行推导无会话；
++  - cdp_client.read_ticket 的故障分类与无会话返回。
++
++不访问真实浏览器、不读取真实 profile 或凭证、不发送飞书消息。
++"""
++import os
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch, Mock
++
++import cdp_client as cdp
++import read_oncall_chat as core
++import watch_and_run as watch
++from test_ticket_notify import card
++
++
++class _FakeConn:
++    """按脚本依次返回页面文本，不连接真实 CDP 浏览器。"""
++
++    def __init__(self, texts):
++        self._texts = list(texts)
++        self.closed = False
++
++    def call(self, method, params=None):
++        return {}
++
++    def ev(self, expr):
++        if self._texts:
++            self._last = self._texts.pop(0)
++        return getattr(self, "_last", "")
++
++    def close(self):
++        self.closed = True
++
++
++SUCCESS_BODY = ("值班号会话编号\noc_" + "a" * 32 +
++                "\n转人工时间\n2026-11-24 11:00:00\n表单类型\nRequest")
++CLOSED_BODY = ("Closure Type\nResolved\nconversation ended at\n"
++               "2026-11-24 10:30:00\n表单类型\nRequest")
++PARTIAL_BODY = "工单标题\n某个待处理问题\n表单类型\nRequest"
++LOGIN_BODY = "Log In With QR Code\nScan this QR code with the Doubao/Feishu mobile app"
++# 负向样本：关闭标签为空，下一行是 Form Type，不得被抓成 closure_type/closed
++EMPTY_LABEL_BODY = "Closure Type\n\nForm Type\nService Ticket"
++# 负向样本：开放排队单，无会话号、无结束时间
++OPEN_QUEUE_BODY = "Form Type\nRequest\nRequester\nrequester-name\n工单标题\n排队中"
++# 负向样本：旧会话结束时间仍在，但已有新一轮转人工和会话号，不得按无会话跳过
++OLD_END_NEW_TRANSFER_BODY = ("conversation ended at\n2026-11-24 09:00:00\n"
++                             "值班号会话编号\noc_" + "d" * 32 +
++                             "\n转人工时间\n2026-11-24 11:00:00\n表单类型\nRequest")
++
++
++class TicketInfoClassificationTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="glata-resolve-test-")
++        core._ticket_cache = {}
++        core._recent_ticket_failure.clear()
++        self.save_patch = patch.object(core, "_save_ticket_cache")
++        self.save_patch.start()
++        self.log_patch = patch.object(core, "log")
++        self.log_patch.start()
++
++    def tearDown(self):
++        self.save_patch.stop()
++        self.log_patch.stop()
++        core._ticket_cache = None
++        core._recent_ticket_failure.clear()
++        self.tmp.cleanup()
++
++    def _meta(self, **over):
++        meta = {"chat_id": None, "transfer_time": None, "session_end_time": None,
++                "closure_type": None, "closed": False, "form_type": "Request"}
++        meta.update(over)
++        return meta
++
++    def test_login_failure_is_retryable_not_skipped(self):
++        with patch.object(cdp, "read_ticket",
++                          side_effect=cdp.GlataLoginRequired("login help")):
++            self.assertIsNone(core.ticket_info("52269457"))
++        failure = core.ticket_failure("52269457")
++        self.assertEqual(failure["reason"], core.TICKET_FAIL_LOGIN)
++        self.assertNotIn("52269457", core._ticket_cache)
++
++    def test_load_failure_is_retryable(self):
++        with patch.object(cdp, "read_ticket",
++                          side_effect=cdp.GlataPageUnavailable("no page")):
++            self.assertIsNone(core.ticket_info("52285442"))
++        self.assertEqual(core.ticket_failure("52285442")["reason"],
++                         core.TICKET_FAIL_LOAD)
++
++    def test_parse_failure_is_retryable(self):
++        with patch.object(cdp, "read_ticket",
++                          side_effect=cdp.GlataFieldsNotReady("fields missing")):
++            self.assertIsNone(core.ticket_info("52285388"))
++        self.assertEqual(core.ticket_failure("52285388")["reason"],
++                         core.TICKET_FAIL_PARSE)
++
++    def test_closed_meta_without_chat_id_is_not_no_session(self):
++        # 关闭/结束但无会话号、又无明确标记：不能替代无会话结论，按解析未就绪重试
++        meta = self._meta(closed=True, closure_type="Resolved",
++                          session_end_time="2026-11-24 10:30:00")
++        with patch.object(cdp, "read_ticket", return_value=meta):
++            self.assertIsNone(core.ticket_info("52181547"))
++        self.assertEqual(core.ticket_failure("52181547")["reason"],
++                         core.TICKET_FAIL_PARSE)
++        self.assertNotIn("52181547", core._ticket_cache)
++
++    def test_explicit_no_session_marker_is_skipped(self):
++        meta = self._meta(explicit_no_session=True)
++        with patch.object(cdp, "read_ticket", return_value=meta):
++            result = core.ticket_info("52181547")
++        self.assertIsNotNone(result)
++        self.assertTrue(result["no_session"])
++        self.assertIsNone(result["chat_id"])
++        self.assertIsNone(core.ticket_failure("52181547"))
++        self.assertIn("52181547", core._ticket_cache)
++
++    def test_alert_meta_is_skipped(self):
++        meta = self._meta(form_type="Alert")
++        with patch.object(cdp, "read_ticket", return_value=meta):
++            result = core.ticket_info("52169626")
++        self.assertTrue(result["alert_only"])
++        self.assertIsNone(core.ticket_failure("52169626"))
++
++    def test_success_meta_keeps_chat_id_and_clears_failure(self):
++        core._recent_ticket_failure["52171547"] = {"reason": core.TICKET_FAIL_PARSE,
++                                                   "detail": "stale"}
++        meta = self._meta(chat_id="oc_" + "b" * 32,
++                          transfer_time="2026-11-24 11:00:00")
++        with patch.object(cdp, "read_ticket", return_value=meta):
++            result = core.ticket_info("52171547")
++        self.assertEqual(result["chat_id"], "oc_" + "b" * 32)
++        self.assertIsNone(core.ticket_failure("52171547"))
++
++    def test_loaded_page_without_session_and_not_closed_is_parse_failure(self):
++        meta = self._meta()  # 已加载，但无会话编号也无结束状态
++        with patch.object(cdp, "read_ticket", return_value=meta):
++            self.assertIsNone(core.ticket_info("52245392"))
++        self.assertEqual(core.ticket_failure("52245392")["reason"],
++                         core.TICKET_FAIL_PARSE)
++
++
++class WatchResolveTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="glata-watch-test-")
++        core._ticket_cache = {}
++        core._recent_ticket_failure.clear()
++        patches = [patch.object(watch, "save_state"), patch.object(watch, "log"),
++                   patch.object(watch.core, "log")]
++        for p in patches:
++            p.start()
++        self.addCleanup(lambda: [p.stop() for p in patches])
++        self.addCleanup(self.tmp.cleanup)
++
++    def _run(self, locate_return, state=None, jobs=None):
++        state = state or {"seen": [], "pending": {}, "tasks": {}}
++        jobs = jobs or {}
++        with patch.object(watch, "fetch_cards", return_value=[card(1)]), \
++             patch.object(watch, "locate_group", side_effect=lambda *a: locate_return), \
++             patch.object(watch, "start_ai_job", return_value={"log_path": "x"}) as ai:
++            watch.process_new(Mock(), None, SimpleNamespace(workers=3), state, jobs)
++        # 测试多轮连续重试：回拨下次重试时间，模拟已到重试点
++        for v in state["pending"].values():
++            v["next_retry"] = 0
++        return state, ai
++
++    def _login_info(self, ticket="52269457"):
++        return {"ticket_no": ticket, "ticket_fail_reason": core.TICKET_FAIL_LOGIN}
++
++    def test_login_failure_goes_to_pending_retry_not_seen(self):
++        state, ai = self._run((None, None, self._login_info(), "ticket_page_failed"))
++        entry = state["pending"][card(1)["message_id"]]
++        self.assertNotIn(card(1)["message_id"], state["seen"])
++        # 登录失败不计入定位预算：retry 不增长，单独 auth_retry 计数
++        self.assertEqual(entry["retry"], 0)
++        self.assertEqual(entry["auth_retry"], 1)
++        self.assertEqual(entry["fail_reason"], core.TICKET_FAIL_LOGIN)
++        ai.assert_not_called()
++
++    def test_login_failure_above_budget_cap_stays_pending(self):
++        mid = card(1)["message_id"]
++        state = {"seen": [], "tasks": {},
++                 "pending": {mid: {"retry": watch.RETRY_MAX, "at": "2026-11-24 11:31",
++                                   "next_retry": 0, "fail_reason": core.TICKET_FAIL_LOGIN}}}
++        state, ai = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
++        # 即使旧 retry 已达上限，登录失败也不 giveup、不入 seen
++        self.assertNotIn(mid, state["seen"])
++        self.assertEqual(state["pending"][mid]["retry"], watch.RETRY_MAX)
++        self.assertEqual(state["pending"][mid]["auth_retry"], 1)
++        ai.assert_not_called()
++
++    def test_login_failure_many_rounds_never_giveup(self):
++        state = {"seen": [], "pending": {}, "tasks": {}}
++        for _ in range(watch.RETRY_MAX + 3):
++            state, ai = self._run(
++                (None, None, self._login_info(), "ticket_page_failed"), state)
++        mid = card(1)["message_id"]
++        self.assertNotIn(mid, state["seen"])
++        self.assertEqual(state["pending"][mid]["auth_retry"], watch.RETRY_MAX + 3)
++        self.assertEqual(state["pending"][mid]["retry"], 0)
++        ai.assert_not_called()
++
++    def test_recovery_after_login_failure_resumes_and_starts_ai(self):
++        state = {"seen": [], "pending": {}, "tasks": {}}
++        state, _ = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
++        mid = card(1)["message_id"]
++        self.assertEqual(state["pending"][mid]["auth_retry"], 1)
++        success_info = {"ticket_no": "52269457", "transfer_time": "2026-11-24 11:35:00"}
++        state, ai = self._run(
++            ({"chat_id": "oc_" + "c" * 32}, None, success_info, "ticket_page"), state)
++        self.assertNotIn(mid, state["seen"])
++        # 成功后转入后台分析：pending 条目变为 running 态，不再停留为登录失败
++        self.assertEqual(state["pending"][mid]["state"], "running")
++        self.assertNotIn("auth_retry", state["pending"][mid])
++        ai.assert_called_once()
++
++    def test_parse_failure_still_consumes_budget_and_giveups(self):
++        state = {"seen": [], "pending": {}, "tasks": {}}
++        info = {"ticket_no": "52245392", "ticket_fail_reason": core.TICKET_FAIL_PARSE}
++        for _ in range(watch.RETRY_MAX):
++            state, ai = self._run((None, None, info, "ticket_page_failed"), state)
++        mid = card(1)["message_id"]
++        self.assertIn(mid, state["seen"])
++        self.assertEqual(state["pending"], {})
++        ai.assert_not_called()
++
++    def test_login_then_parse_transition_drops_auth_counter(self):
++        state = {"seen": [], "pending": {}, "tasks": {}}
++        state, _ = self._run((None, None, self._login_info(), "ticket_page_failed"), state)
++        mid = card(1)["message_id"]
++        info = {"ticket_no": "52269457", "ticket_fail_reason": core.TICKET_FAIL_PARSE}
++        state, _ = self._run((None, None, info, "ticket_page_failed"), state)
++        entry = state["pending"][mid]
++        self.assertEqual(entry["retry"], 1)
++        self.assertNotIn("auth_retry", entry)
++        self.assertEqual(entry["fail_reason"], core.TICKET_FAIL_PARSE)
++
++    def test_explicit_no_session_is_marked_seen_without_retry(self):
++        info = {"ticket_no": "52181547", "explicit_no_session": True}
++        state, ai = self._run((None, None, info, "resolved_no_session"))
++        self.assertIn(card(1)["message_id"], state["seen"])
++        self.assertEqual(state["pending"], {})
++        ai.assert_not_called()
++
++    def test_alert_ticket_is_marked_seen_without_retry(self):
++        info = {"ticket_no": "52169626", "alert_only": True}
++        state, ai = self._run((None, None, info, "alert_ticket"))
++        self.assertIn(card(1)["message_id"], state["seen"])
++        self.assertEqual(state["pending"], {})
++        ai.assert_not_called()
++
++    def test_locate_group_attaches_login_reason_on_failure(self):
++        core._recent_ticket_failure["52269457"] = {"reason": core.TICKET_FAIL_LOGIN,
++                                                   "detail": "login help"}
++        with patch.object(core, "ticket_info", return_value=None):
++            group, _, info, reason = watch.locate_group(Mock(), card(1, ticket="52269457"), None)
++        self.assertIsNone(group)
++        self.assertEqual(reason, "ticket_page_failed")
++        self.assertEqual(info["ticket_fail_reason"], core.TICKET_FAIL_LOGIN)
++
++
++class ReadTicketClassificationTests(unittest.TestCase):
++    def _read(self, texts, timeout=1.0, poll=0.01):
++        with patch.object(cdp, "ensure_chrome", return_value=True), \
++             patch.object(cdp, "_pick_page", return_value={"webSocketDebuggerUrl": "ws://x"}), \
++             patch.object(cdp, "_open_page"), \
++             patch.object(cdp.time, "sleep"), \
++             patch.object(cdp, "_Conn", lambda ws: _FakeConn(texts)):
++            return cdp.read_ticket("52269457", timeout=timeout, poll=poll)
++
++    def test_login_page_raises_login_required(self):
++        with self.assertRaises(cdp.GlataLoginRequired):
++            self._read([LOGIN_BODY] * 5)
++
++    def test_closed_page_without_chat_id_is_fields_not_ready(self):
++        # 关闭但无会话号、无明确标记：不能判无会话，按字段未就绪重试
++        with self.assertRaises(cdp.GlataFieldsNotReady):
++            self._read([CLOSED_BODY], timeout=0.05, poll=0.01)
++
++    def test_empty_closure_label_not_parsed_as_closed(self):
++        f = cdp.parse_fields(EMPTY_LABEL_BODY)
++        self.assertIsNone(f["closure_type"])
++        self.assertFalse(f["closed"])
++        self.assertEqual(f["form_type"], "Service Ticket")
++
++    def test_open_queue_without_session_is_fields_not_ready(self):
++        with self.assertRaises(cdp.GlataFieldsNotReady):
++            self._read([OPEN_QUEUE_BODY], timeout=0.05, poll=0.01)
++
++    def test_old_end_with_new_transfer_keeps_chat_id(self):
++        meta = self._read([OLD_END_NEW_TRANSFER_BODY])
++        self.assertEqual(meta["chat_id"], "oc_" + "d" * 32)
++        self.assertEqual(meta["transfer_time"], "2026-11-24 11:00:00")
++        self.assertNotIn("no_session", meta)
++
++    def test_empty_body_timeout_is_load_failure(self):
++        with self.assertRaises(cdp.GlataPageUnavailable):
++            self._read([""], timeout=0.05, poll=0.01)
++
++    def test_partial_body_timeout_is_parse_failure(self):
++        with self.assertRaises(cdp.GlataFieldsNotReady):
++            self._read([PARTIAL_BODY], timeout=0.05, poll=0.01)
++
++    def test_success_body_returns_chat_id(self):
++        meta = self._read([SUCCESS_BODY])
++        self.assertEqual(meta["chat_id"], "oc_" + "a" * 32)
++        self.assertEqual(meta["transfer_time"], "2026-11-24 11:00:00")
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)

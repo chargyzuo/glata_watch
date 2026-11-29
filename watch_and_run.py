@@ -14,7 +14,7 @@
   python3 watch_and_run.py --once             # 只跑一轮（自测用）
   python3 watch_and_run.py --run-existing     # 启动时把已有未处理卡片也补跑一遍
   python3 watch_and_run.py --interval 30      # 30s 轮询
-  python3 watch_and_run.py --no-ocr --model "DeepSeek V4.1 Flash"
+  python3 watch_and_run.py --no-ocr --model <模型名>
 
 退出：Ctrl+C
 """
@@ -30,6 +30,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import read_oncall_chat as core
 from ai_task_guard import task_key, atomic_text, read_json, StateError
+from project_config import get_ai_model, get_startup_settings, is_valid_model_name
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AI_SCRIPT = os.path.join(BASE_DIR, "oncall_ai_summary.py")
@@ -103,9 +104,15 @@ def fetch_cards(runner, page_size=50, notifier=None):
 # ---------- 定位值班号 ----------
 
 def locate_group(runner, card, cache):
-    """返回 (group, cache, info, reason)；group 为 None 表示定位失败。
+    """返回 (group, cache, info, reason)；group 为 None 表示定位失败或可忽略。
 
     唯一路径：卡片工单号 -> 工单页权威 chat_id / 转人工时间，不猜群名。
+    reason 分类：
+      - ticket_page       工单页取到值班号会话；
+      - alert_ticket      告警工单，确无值班号，可忽略；
+      - resolved_no_session 页面经确认的明确无会话标记，可忽略；
+      - no_ticket_no      卡片缺工单号，可忽略；
+      - ticket_page_failed 授权/加载/解析失败，必须重试，不可跳过。
     """
     info = core.parse_card(card.get("content", ""), card.get("mentions") or [])
 
@@ -118,6 +125,13 @@ def locate_group(runner, card, cache):
                         alert_only=bool(tmeta.get("alert_only")))
         if tmeta and tmeta.get("alert_only"):
             return None, cache, info, "alert_ticket"
+        if tmeta and (tmeta.get("explicit_no_session") or tmeta.get("no_session")) \
+                and not tmeta.get("chat_id"):
+            info["transfer_time"] = tmeta.get("transfer_time")
+            info["session_end_time"] = tmeta.get("session_end_time")
+            info["closed"] = bool(tmeta.get("closed"))
+            info["closure_type"] = tmeta.get("closure_type")
+            return None, cache, info, "resolved_no_session"
         if tmeta and tmeta.get("chat_id"):
             info["transfer_time"] = tmeta.get("transfer_time")
             info["session_end_time"] = tmeta.get("session_end_time")
@@ -132,6 +146,8 @@ def locate_group(runner, card, cache):
     rname, rid = info.get("reporter_name"), info.get("reporter_open_id")
     if not tno:
         return None, cache, info, "no_ticket_no"
+    failure = core.ticket_failure(tno) or {}
+    info["ticket_fail_reason"] = failure.get("reason")
     return None, cache, info, "ticket_page_failed"
 
 
@@ -245,9 +261,11 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
     # 之前待定（Glata 还没拉进群）的卡片，到重试时间才重新尝试；正在后台跑的不重投
     now = time.time()
     retry_ids = [k for k, v in state["pending"].items()
-                 if v.get("retry", 0) < RETRY_MAX
-                 and v.get("state") != "running"
+                 if v.get("state") != "running"
                  and v.get("next_retry", 0) <= now
+                 # 登录失效属外部依赖，单独计数，不受定位预算上限约束
+                 and (v.get("fail_reason") == core.TICKET_FAIL_LOGIN
+                      or v.get("retry", 0) < RETRY_MAX)
                  and k not in jobs]
     retry_cards = [c for c in cards if c.get("message_id") in retry_ids]
     by_id = {}
@@ -296,6 +314,13 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                 state["pending"].pop(mid, None)
                 save_state(state)
                 continue
+            if err == "resolved_no_session":
+                log("[skip] %s 页面明确标记无活跃值班号会话，不重试"
+                    % info.get("ticket_no"))
+                state["seen"].append(mid)
+                state["pending"].pop(mid, None)
+                save_state(state)
+                continue
             if group and info.get("closed"):
                 log("[skip] %s 工单已结束（%s），值班号群已关闭，不再拉取"
                     % (info.get("ticket_no"), info.get("closure_type") or "-"))
@@ -304,16 +329,38 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                 save_state(state)
                 continue
             if not group:
-                n = state["pending"].get(mid, {}).get("retry", 0) + 1
-                if n >= RETRY_MAX:
-                    log("[giveup] %s 重试 %d 次仍读不到工单页 chat_id，放弃" % (mid, RETRY_MAX))
-                    state["seen"].append(mid)
-                    state["pending"].pop(mid, None)
+                prev = state["pending"].get(mid, {})
+                reason = info.get("ticket_fail_reason")
+                reason_labels = {
+                    core.TICKET_FAIL_LOAD: "工单页加载失败",
+                    core.TICKET_FAIL_PARSE: "工单页字段未就绪",
+                }
+                if reason == core.TICKET_FAIL_LOGIN:
+                    # 授权失效是外部登录态问题，不是工单本身无会话：单独认证计数，
+                    # 不增长定位预算、不 giveup、不入 seen；登录恢复后随下一轮正常重试。
+                    auth_n = prev.get("auth_retry", 0) + 1
+                    state["pending"][mid] = {
+                        "retry": prev.get("retry", 0),
+                        "auth_retry": auth_n,
+                        "at": card.get("create_time"),
+                        "next_retry": time.time() + RETRY_GAP,
+                        "fail_reason": reason,
+                    }
+                    log("[auth] 工单页登录态失效，认证等待第 %d 次（不计入定位预算），%ds 后重试"
+                        % (auth_n, RETRY_GAP))
                 else:
-                    state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
-                                             "next_retry": time.time() + RETRY_GAP}
-                    log("[pending] 工单页未取到 chat_id，第 %d 次，%ds 后重试"
-                        % (n, RETRY_GAP))
+                    n = prev.get("retry", 0) + 1
+                    label = reason_labels.get(reason, "工单页未取到 chat_id")
+                    if n >= RETRY_MAX:
+                        log("[giveup] %s 重试 %d 次仍读不到工单页（%s），放弃"
+                            % (mid, RETRY_MAX, label))
+                        state["seen"].append(mid)
+                        state["pending"].pop(mid, None)
+                    else:
+                        state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
+                                                 "next_retry": time.time() + RETRY_GAP,
+                                                 "fail_reason": reason}
+                        log("[pending] %s，第 %d 次，%ds 后重试" % (label, n, RETRY_GAP))
                 save_state(state)
                 continue
 
@@ -385,22 +432,35 @@ def acquire_single_instance():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=2, help="轮询间隔秒数，默认 2")
+    ap.add_argument("--interval", type=int, default=None,
+                    help="轮询间隔秒数；未传时由中央配置 JSON/env/默认解析")
     ap.add_argument("--once", action="store_true", help="只跑一轮就退出（自测用）")
     ap.add_argument("--run-existing", action="store_true", help="启动时把已有未处理卡片也补跑")
-    ap.add_argument("--model", default="DeepSeek V4.1 Flash", help="doubao 模型")
-    ap.add_argument("--timeout", type=int, default=420, help="单次 AI 超时秒数")
-    ap.add_argument("--workers", type=int, default=3, help="同时并行分析的工单数，默认 3")
+    ap.add_argument("--model", default=get_ai_model(),
+                    help="doubao 模型；CLI 显式传入优先于 config.local.json 的 ai_model")
+    ap.add_argument("--timeout", type=int, default=None, help="单次 AI 超时秒数；未传时由中央配置解析")
+    ap.add_argument("--workers", type=int, default=None, help="同时并行分析的工单数；未传时由中央配置解析")
     ap.add_argument("--limit", type=int, default=None, help="透传给阶段3 的 --limit（默认不传=全部）")
     ap.add_argument("--no-ocr", action="store_true", help="透传 --no-ocr")
     ap.add_argument("--no-session", action="store_true", help="透传 --no-session")
-    ap.add_argument("--notify-mode", choices=("off", "human", "all"), default="off",
+    ap.add_argument("--notify-mode", choices=("off", "human", "all"), default=None,
                     help="工单增强提示：off 关闭 / human 仅人工 / all 含告警；启动入口用 -at")
     ap.add_argument("-at", nargs="?", const="human", choices=("human", "all"), default=None,
                     help="-at 仅人工工单；-at all 包含告警（均仅 @本人）")
     args = ap.parse_args()
+    if not is_valid_model_name(args.model):
+        ap.error("模型名非法（仅允许字母数字与空格 . / _ - + :，不接受 shell 元字符）：%s" % args.model)
     if args.at:
         args.notify_mode = args.at
+    startup = get_startup_settings()
+    if args.interval is None:
+        args.interval = startup["watch_interval"]["value"]
+    if args.workers is None:
+        args.workers = startup["workers"]["value"]
+    if args.timeout is None:
+        args.timeout = startup["ai_timeout"]["value"]
+    if args.notify_mode is None:
+        args.notify_mode = startup["notify_mode"]["value"]
 
     _lock = acquire_single_instance()
     notifier = None

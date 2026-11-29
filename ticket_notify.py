@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from project_config import get_setting
+from project_config import get_setting, get_bot_credentials, get_notify_open_id
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_APP_ID = get_setting("bot_app_id")
@@ -33,11 +33,11 @@ class NotifyError(Exception):
         self.uncertain = uncertain
 
 
-def load_credentials(path):
-    """标准 JSON 对象或单元素数组；兼容现有 [{app_ip:密钥}] 文件。"""
+def _parse_legacy_credentials(path):
+    """解析迁移期遗留凭证文件（标准 JSON / 单元素数组 / 旧 app_ip 形态）。"""
     p = Path(path).expanduser()
     if not p.is_file():
-        raise NotifyError("找不到机器人凭证文件，请检查 GLATA_BOT_CREDENTIALS")
+        raise NotifyError("找不到机器人凭证文件，请检查配置")
     if stat.S_IMODE(p.stat().st_mode) & 0o077:
         raise NotifyError("机器人凭证权限过宽，请先 chmod 600 凭证文件")
     raw = p.read_text(encoding="utf-8-sig").strip()
@@ -60,6 +60,13 @@ def load_credentials(path):
     if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", secret):
         raise NotifyError("机器人 App Secret 未配置或格式无效")
     return app_id, secret
+
+
+def load_credentials(credentials=None):
+    """中央 accessor 优先；传入文件路径时仅用于测试 / 迁移期遗留解析。"""
+    if credentials is None:
+        return get_bot_credentials()
+    return _parse_legacy_credentials(credentials)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -335,9 +342,8 @@ class NotificationManager:
 
 
 def create_manager(mode, core, logger, preflight=True):
-    credentials = os.environ.get("GLATA_BOT_CREDENTIALS") or str(BASE_DIR / "app_secret.json")
-    client = BotClient(credentials, os.environ.get("GLATA_NOTIFY_CHAT_ID") or DEFAULT_CHAT_ID,
-                       core.TARGET_USER_NAME, os.environ.get("GLATA_NOTIFY_OPEN_ID"))
+    client = BotClient(None, get_setting("notify_chat_id", DEFAULT_CHAT_ID),
+                       core.TARGET_USER_NAME, get_notify_open_id())
     if preflight:
         client.preflight()  # 启动时只鉴权/读成员，不发消息、不加急。
     return NotificationManager(mode, client, BASE_DIR / "oncall_chats" / ".notify_state.json", core, logger)
@@ -350,9 +356,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     import read_oncall_chat as core
     try:
-        client = BotClient(os.environ.get("GLATA_BOT_CREDENTIALS") or str(BASE_DIR / "app_secret.json"),
-                           os.environ.get("GLATA_NOTIFY_CHAT_ID") or DEFAULT_CHAT_ID,
-                           core.TARGET_USER_NAME, os.environ.get("GLATA_NOTIFY_OPEN_ID"))
+        client = BotClient(None, get_setting("notify_chat_id", DEFAULT_CHAT_ID),
+                           core.TARGET_USER_NAME, get_notify_open_id())
         client.preflight()
         print("机器人鉴权、提醒群成员和本人身份校验通过（未发送消息、未拨打电话）")
     except NotifyError as exc:

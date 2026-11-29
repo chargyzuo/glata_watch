@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 
-from project_config import get_setting, user_ids
+from project_config import get_setting, get_ocr_settings, user_ids
 
 # 个人标识由本机配置提供，源码和 Git 历史不得包含真实会话/用户 ID。
 # 一个用户在不同应用下的 open_id 不同，集合加姓名兜底避免漏单。
@@ -392,6 +392,26 @@ def position(m):
 
 _ticket_cache = None
 
+# 工单页读取失败分类：三类都按失败/重试处理，不能当成「确无值班号会话」跳过。
+TICKET_FAIL_LOGIN = "login_required"        # 网页登录态失效（授权失败）
+TICKET_FAIL_LOAD = "page_unavailable"       # 浏览器/导航/页面空白（加载失败）
+TICKET_FAIL_PARSE = "fields_not_ready"      # 页面已加载但字段未就绪（解析失败）
+
+_recent_ticket_failure = {}
+
+
+def ticket_failure(ticket_no):
+    """最近一次工单页读取失败的分类：{"reason", "detail"}；成功后清空。"""
+    return _recent_ticket_failure.get(str(ticket_no))
+
+
+def _record_ticket_failure(ticket_no, reason, detail):
+    _recent_ticket_failure[str(ticket_no)] = {"reason": reason, "detail": str(detail)}
+
+
+def _clear_ticket_failure(ticket_no):
+    _recent_ticket_failure.pop(str(ticket_no), None)
+
 
 def _load_ticket_cache():
     global _ticket_cache
@@ -439,7 +459,8 @@ def ticket_info(ticket_no, force=False):
     """用工单号打开 Glata 工单页，取权威字段：值班号会话编号 + 转人工时间。
 
     读页面依赖一个已登录的调试浏览器（cdp_client，登录一次长期复用）。
-    命中缓存时不碰浏览器；读不到返回 None，由调用方按定位失败处理。
+    命中缓存时不碰浏览器；授权/加载/解析失败返回 None 并记录分类，由调用方按
+    定位失败处理并重试；只有告警或页面经确认的明确无会话标记才返回元数据。
     """
     if not ticket_no:
         return None
@@ -449,17 +470,33 @@ def ticket_info(ticket_no, force=False):
         # 旧版缓存没有 closed 字段，命中也要重读一次，避免用过期结构
         if (time.time() - hit.get("fetched_at", 0) < TICKET_CACHE_TTL
                 and "closed" in hit):
+            _clear_ticket_failure(ticket_no)
             return hit
     try:
         import cdp_client
     except Exception as e:
+        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
         log("[ticket] cdp_client 不可用: %s" % e)
         return None
     try:
         meta = cdp_client.read_ticket(ticket_no)
-    except Exception as e:
-        log("[ticket] 读工单页失败 %s: %s" % (ticket_no, e))
+    except cdp_client.GlataLoginRequired as e:
+        _record_ticket_failure(ticket_no, TICKET_FAIL_LOGIN, e)
+        log("[ticket] 读工单页失败 %s [登录态失效]: %s" % (ticket_no, e))
         return None
+    except cdp_client.GlataPageUnavailable as e:
+        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
+        log("[ticket] 读工单页失败 %s [页面加载失败]: %s" % (ticket_no, e))
+        return None
+    except cdp_client.GlataFieldsNotReady as e:
+        _record_ticket_failure(ticket_no, TICKET_FAIL_PARSE, e)
+        log("[ticket] 读工单页失败 %s [字段未就绪]: %s" % (ticket_no, e))
+        return None
+    except Exception as e:
+        _record_ticket_failure(ticket_no, TICKET_FAIL_LOAD, e)
+        log("[ticket] 读工单页失败 %s [未知加载异常]: %s" % (ticket_no, e))
+        return None
+    _clear_ticket_failure(ticket_no)
     ft = (meta.get("form_type") or "").strip()
     if ft and re.match(r"^(Alert|告警)$", ft, re.I):
         meta["fetched_at"] = time.time()
@@ -469,6 +506,15 @@ def ticket_info(ticket_no, force=False):
         log("[skip] %s 是告警工单（Form Type=%s），无需值班号记录" % (ticket_no, ft))
         return meta
     if not meta.get("chat_id"):
+        # 只认页面经确认的明确无会话标记；关闭/结束状态不能替代该结论，否则按解析未就绪重试。
+        if meta.get("explicit_no_session"):
+            meta["no_session"] = True
+            meta["fetched_at"] = time.time()
+            cache[str(ticket_no)] = meta
+            _save_ticket_cache()
+            log("[ticket] %s 页面明确标记无活跃值班号会话" % ticket_no)
+            return meta
+        _record_ticket_failure(ticket_no, TICKET_FAIL_PARSE, "工单页未给出会话编号")
         log("[ticket] 工单页未给出会话编号: %s" % ticket_no)
         return None
     meta["fetched_at"] = time.time()
@@ -512,11 +558,12 @@ def fetch_chat_messages(runner, chat_id, page_size=50, page_all=False, page_limi
 
 WELCOME_MARK = "欢迎来到 IT 值班号"
 BOT_NAMES = {"IT 值班号", "工程师", "系统", "值班号", "机器人", ""}
-IMG_DIR = os.environ.get("ONCALL_IMG_DIR") or "/private/tmp/oncall_imgs"   # 注意: tesseract 读不了 /tmp 软链
-TESSERACT = os.environ.get("TESSERACT_BIN") or "tesseract"
-OCR_LANG = os.environ.get("OCR_LANG", "eng+chi_sim")
-# macOS 原生 Vision 引擎（本地离线、中文识别明显优于 tesseract），缺失时回退 tesseract
-VISION_OCR = os.environ.get("VISION_OCR_BIN") or os.path.join(BASE_DIR, "bin", "vision_ocr")
+_OCR = get_ocr_settings()
+IMG_DIR = _OCR["img_dir"]  # 注意: tesseract 读不了 /tmp 软链
+TESSERACT = _OCR["tesseract_bin"]
+OCR_LANG = _OCR["lang"]
+# macOS 原生 Vision 引擎（本地离线、中文识别明显优于 tesseract），未配置时回退内置候选路径
+VISION_OCR = _OCR["vision_bin"] or os.path.join(BASE_DIR, "bin", "vision_ocr")
 OCR_CACHE_VER = "v5"          # 换引擎/改算法后递增，旧缓存自动作废
 
 

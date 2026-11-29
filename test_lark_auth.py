@@ -92,6 +92,11 @@ class AuthTests(unittest.TestCase):
             (root/'project_config.py').write_text('raise SystemExit(0)\n')
             (root/'deploy_check.py').write_text('print("[错误] 合成授权失效");raise SystemExit(4)\n')
             (root/'cdp_client.py').write_text('raise RuntimeError("不应启动")\n')
+            # 统一预检入口在沙盒内委托既有 deploy_check；夹具不复制 startup_diag 的真实依赖。
+            (root/'startup_diag.py').write_text(
+                'import sys, deploy_check\n'
+                'sys.argv = ["deploy_check.py"] + [a for a in sys.argv[1:] if a in ("--preflight", "--auth-on-failure")]\n'
+                'sys.exit(deploy_check.main())\n')
             bindir=root/'bin';bindir.mkdir();wrapper=bindir/'python3'
             wrapper.write_text('#!/bin/bash\nexec '+shlex.quote(sys.executable)+' "$@"\n');wrapper.chmod(0o755)
             env=dict(os.environ,PATH=str(bindir)+os.pathsep+'/usr/bin:/bin',GLATA_BG='1')
@@ -278,6 +283,11 @@ else:
             (root/'authorized').unlink()
             (root/'cdp_client.py').write_text('print("fixture browser ready")\n')
             (root/'watch_and_run.py').write_text('import time; time.sleep(30)\n')
+            # 新统一预检模块在沙盒内委托既有 deploy_check 完成本人授权恢复（真实环境由 startup_diag.py 分层诊断）。
+            (root/'startup_diag.py').write_text(
+                'import sys, deploy_check\n'
+                'sys.argv = ["deploy_check.py"] + [a for a in sys.argv[1:] if a in ("--preflight", "--auth-on-failure")]\n'
+                'sys.exit(deploy_check.main())\n')
             wrapper = root/'bin'/'python3'
             wrapper.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' "$@"\n'); wrapper.chmod(0o755)
             env['GLATA_BG'] = '1'
