@@ -119,7 +119,8 @@ def _timeout_continue_prompt(days, t0, alert_block):
                           "告警标记、消息 ID 或告警群链接不得写入结论。")
     else:
         alert_boundary = "本轮未提供任何可引用告警参考；不得编造或引用未核对的告警。"
-    return TIMEOUT_CONTINUE_PROMPT + "\n" + boundary + "\n" + alert_boundary
+    return (TIMEOUT_CONTINUE_PROMPT + "\n" + boundary + "\n" + alert_boundary
+            + "\n" + prompt_builder.user_communication_policy())
 
 
 def render_chat(messages, limit, runner=None, ocr=True):

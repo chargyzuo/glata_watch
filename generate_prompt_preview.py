@@ -119,6 +119,7 @@ SECTION_SKELETON = [
     ("alert_reference", "告警参考来源"),
     ("skills", "Skill 用途 / 只读边界"),
     ("evidence_rules", "证据与引用约束"),
+    ("communication_policy", "通信与资料外发边界"),
     ("output_structure", "输出结构"),
 ]
 

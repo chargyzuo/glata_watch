@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch, Mock
 import ai_task_guard as guard
 import oncall_ai_summary as ai
+import prompt_builder as pb
 import read_oncall_chat as core
 import watch_and_run as watch
 from test_ticket_notify import card
@@ -202,9 +203,13 @@ with patch.object(core,'ONCALL_DIR',str(root)),patch.object(core,'log'),patch.ob
                 self.assertEqual(argv[1:3], ['-C', core.BASE_DIR])
                 self.assertLess(argv.index('-C'), argv.index('--resume'))
                 self.assertLess(argv.index('-C'), argv.index('-p'))
-                # 关键：超时重试只续写，不把完整聊天记录/问题重发到同一会话。
-                self.assertEqual(argv[argv.index('-p')+1], ai.TIMEOUT_CONTINUE_PROMPT)
-                self.assertNotIn('聊天记录内容', argv[argv.index('-p')+1])
+                # 关键：超时重试只续写，不把完整聊天记录/问题重发到同一会话；
+                # 保留原续写指令、本轮窗口边界与共享安全段，不再要求整段提示词等同旧常量。
+                continue_prompt = argv[argv.index('-p')+1]
+                self.assertIn(ai.TIMEOUT_CONTINUE_PROMPT, continue_prompt)
+                self.assertIn('本轮检索/引用边界', continue_prompt)
+                self.assertIn(pb.user_communication_policy(), continue_prompt)
+                self.assertNotIn('聊天记录内容', continue_prompt)
 
     def test_new_session_native_directory_precedes_business_args(self):
         msgs=[{'content':'synthetic', 'sender':{'name':'fixture'}, 'create_time':'fixture'}]
