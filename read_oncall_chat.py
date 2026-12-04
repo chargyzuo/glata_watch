@@ -205,12 +205,13 @@ class LarkRunner(object):
         """CLI 会话疑似异常时清空缓存，下次调用重新探测候选。"""
         self.lark = None
 
-    def call(self, args):
+    def call(self, args, *, timeout=None):
+        options = {"timeout": timeout} if timeout is not None else {}
         if self.lark:
-            return self._run(self.lark, args)
+            return self._run(self.lark, args, **options)
         for p in self.candidates:
             try:
-                d = self._run(p, args)
+                d = self._run(p, args, **options)
                 self.lark = p
                 return d
             except LarkAuthError:
@@ -509,6 +510,10 @@ def ticket_info(ticket_no, force=False):
         # 只认页面经确认的明确无会话标记；关闭/结束状态不能替代该结论，否则按解析未就绪重试。
         if meta.get("explicit_no_session"):
             meta["no_session"] = True
+            if meta.get("no_session_reason") == "ts_escalation":
+                # 单张卡片由 watcher 标记已跳过；不要跨转单轮次缓存“永远没有会话”。
+                log("[skip] %s TS 升级、无值班号：不查聊天记录，无需 AI 分析" % ticket_no)
+                return meta
             meta["fetched_at"] = time.time()
             cache[str(ticket_no)] = meta
             _save_ticket_cache()
@@ -820,6 +825,9 @@ def process_card(runner, card, cache, chat_page_size):
     #    好处是不依赖群名、也不依赖 Glata 是否已经把你拉进群
     if tno:
         tmeta = ticket_info(tno)
+        if tmeta and tmeta.get("no_session_reason") == "ts_escalation" and not tmeta.get("chat_id"):
+            result.update(status="ts_escalation_skip", hint="TS 升级、无值班号，不查聊天记录")
+            return result, cache
         if tmeta and tmeta.get("chat_id"):
             group = {"chat_id": tmeta["chat_id"], "name": None}
             match_by = "ticket_page"

@@ -151,15 +151,13 @@ class Window:
             "chat_id": self.chat_id,
             "start_epoch": self.start_epoch,
             "end_epoch": self.end_epoch,
-            "start": format_epoch(self.start_epoch, self.tz_offset_hours),
-            "end": format_epoch(self.end_epoch, self.tz_offset_hours),
+            # CLI 的 ISO 8601 解析器要求 T；展示文本的空格格式不能直接发送。
+            "start": format_epoch(self.start_epoch, self.tz_offset_hours).replace(" ", "T", 1),
+            "end": format_epoch(self.end_epoch, self.tz_offset_hours).replace(" ", "T", 1),
         }
 
     def cli_range_args(self) -> list:
-        """下推参数转 CLI 参数列表；``--end`` 仅在通道支持时追加。
-
-        既有 lark-cli 链路只认 ``--start``；``--end`` 留给支持结束时间的通道。
-        """
+        """返回 lark-cli 支持的 ISO 8601 起止参数；本地仍严格按 epoch 裁剪。"""
         params = self.server_range_params()
         return ["--start", params["start"], "--end", params["end"]]
 
@@ -293,6 +291,7 @@ class ReferenceResult:
     accepted: list = field(default_factory=list)
     rejected: list = field(default_factory=list)
     window: Optional[Window] = None
+    incomplete_reason: Optional[str] = None
 
     def accepted_ids(self) -> set:
         return {m.get("message_id") for m in self.accepted if m.get("message_id")}

@@ -165,9 +165,23 @@ def load_stage2_messages(key, max_age=900):
         return None
 
 
+class SkipTsWithoutSession(RuntimeError):
+    """卡片确认为 TS 转单且无值班号；此单没有可分析的聊天。"""
+
+
 def resolve_target(args, runner):
     """返回 (chat_id, chat_name, key, ticket_info)"""
     if args.chat_id:
+        if getattr(args, "ticket_context_stdin", False):
+            # 监控已核对同一卡片和工单页。小段元数据通过临时 stdin 传递，不进进程参数。
+            try:
+                ticket = json.loads(sys.stdin.read(16385))
+                if (not isinstance(ticket, dict) or set(ticket) - {"ticket_no", "ticket_title", "reporter_name"}
+                        or any(not isinstance(v, str) for v in ticket.values())):
+                    raise ValueError()
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("无法读取已核验的工单上下文，未运行分析") from exc
+            return args.chat_id, ticket.get("reporter_name") or "工单页直取", args.chat_id, ticket
         name = None
         try:
             d = runner.call(["im", "chats", "get", "--chat-id", args.chat_id, "--format", "json"])
@@ -198,6 +212,8 @@ def resolve_target(args, runner):
     # 主路径：卡片工单号 -> Glata 工单页拿权威 chat_id 与转人工时间
     tno = info.get("ticket_no")
     tmeta = core.ticket_info(tno) if tno else None
+    if tmeta and tmeta.get('no_session_reason') == 'ts_escalation' and not tmeta.get('chat_id'):
+        raise SkipTsWithoutSession('工单 %s TS 升级、无值班号，不查聊天记录或调用 AI' % tno)
     if tmeta and tmeta.get("chat_id"):
         if tmeta.get("closed"):
             raise RuntimeError("工单 %s 已结束（%s），值班号群已关闭，无需分析"
@@ -307,6 +323,7 @@ def main():
     ap.add_argument("--model", default=MODEL, help="模型；CLI 显式传入优先于 config.local.json 的 ai_model")
     ap.add_argument("--dry-run", action="store_true", help="只打印提示词，不调 doubao")
     ap.add_argument("--task-key", default=None, help="监控传入的同工单同轮次幂等键；通常无需手动指定")
+    ap.add_argument("--ticket-context-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--raw", action="store_true", help="原样输出 doubao cli 的 stdout（不过滤元数据）")
     args = ap.parse_args()
 
@@ -335,6 +352,9 @@ def main():
 
     try:
         chat_id, chat_name, key, ticket = resolve_target(args, runner)
+    except SkipTsWithoutSession as e:
+        core.log("[skip] %s" % e)
+        return 0
     except RuntimeError as e:
         core.log("[error] %s" % e)
         return 2
@@ -367,6 +387,41 @@ def main():
         return 10
 
 
+def _read_alert_window(runner, window, *, page_limit=30, budget=105):
+    """逐页读取并保留成功页；不让整段窗口共用一次 40 秒 CLI 超时。"""
+    base = ["im", "+chat-messages-list", "--chat-id", window.chat_id,
+            "--page-size", "50", "--format", "json", "--no-reactions", "--order", "desc",
+            *window.cli_range_args()]
+    deadline = time.monotonic() + budget
+    messages, seen_tokens, token = {}, set(), None
+    for _ in range(page_limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return list(messages.values()), "超过告警查询时限"
+        try:
+            payload = runner.call(base + (["--page-token", token] if token else []),
+                                  timeout=min(12, remaining))
+            data = payload["data"]
+            rows = data["messages"]
+            if not isinstance(rows, list) or not isinstance(data.get("has_more"), bool):
+                raise ValueError("分页结果缺少消息或完成标志")
+            for m in rows:
+                if (isinstance(m, dict) and m.get("message_id") and not m.get("deleted")
+                        and m.get("chat_id", window.chat_id) == window.chat_id):
+                    item = dict(m)
+                    item["url"] = m.get("message_app_link") or m.get("url")
+                    messages.setdefault(m["message_id"], item)
+            if not data["has_more"]:
+                return list(messages.values()), None
+            token = data.get("page_token")
+            if not isinstance(token, str) or not token or token in seen_tokens:
+                return list(messages.values()), "分页游标缺失或重复"
+            seen_tokens.add(token)
+        except Exception as exc:
+            return list(messages.values()), "分页读取失败（%s）" % type(exc).__name__
+    return list(messages.values()), "达到告警分页上限"
+
+
 def _fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None):
     """告警参考群：中央按滚动窗口分页拉取 -> 本地裁剪 -> 相关性 gate -> 上下文段落。
 
@@ -378,18 +433,21 @@ def _fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None):
         return "", ahw.ReferenceResult() if ahw is not None else None
     try:
         window = ahw.build_window(ALERT_REFERENCE_CHAT_ID, days=days, now=now)
-        params = window.server_range_params()
-        d = runner.call(["im", "+chat-messages-list", "--chat-id", ALERT_REFERENCE_CHAT_ID,
-                         "--page-size", "50", "--format", "json", "--no-reactions",
-                         "--start", params["start"], "--end", params["end"],
-                         "--page-all", "--page-limit", "20"])
-        alert_msgs = (d.get("data") or {}).get("messages") or []
+        alert_msgs, incomplete_reason = _read_alert_window(runner, window)
         context = {"chat_text": chat_text,
                    "ticket_title": (ticket or {}).get("ticket_title"),
                    "chat_id": chat_id,
                    "reporter": (ticket or {}).get("reporter_name")}
         result = ahw.select_references(alert_msgs, window, context=context, max_items=10)
+        result.incomplete_reason = incomplete_reason
         block = ahw.build_reference_block(result.accepted, window)
+        if incomplete_reason and not result.accepted:
+            block = "（告警参考查询未完成；已读取部分未发现直接相关告警，不能据此判断无告警）"
+        if incomplete_reason:
+            core.log("[warn] 告警参考未查全：%s；成功页 %d 条，不据此判断全量窗口无告警"
+                     % (incomplete_reason, len(alert_msgs)))
+            if result.accepted:
+                block += "\n（告警查询未查全，以上仅为已核验条目。）"
         core.log("[alert] 窗口召回候选 %d 条，纳入直接相关 %d 条"
                  % (len(alert_msgs), len(result.accepted)))
         return block, result
@@ -397,9 +455,9 @@ def _fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None):
         core.log("[warn] 告警参考群拉取/gate 失败: %s: %s" % (type(exc).__name__, exc))
         try:
             window = ahw.build_window(ALERT_REFERENCE_CHAT_ID, days=days, now=now)
-            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult(accepted=[], rejected=[], window=window)
+            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult(window=window, incomplete_reason="窗口查询失败")
         except Exception:
-            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult()
+            return "（未取得告警参考，本轮不纳入任何告警）", ahw.ReferenceResult(incomplete_reason="窗口查询失败")
 
 
 def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
@@ -417,12 +475,15 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
             msgs = core.fetch_chat_messages(runner, chat_id, args.page_size, page_all=True, since=since)
         except RuntimeError as e:
             if "230002" in str(e):
-                # 工单 resolve 后值班号群会关闭/把成员移出，属于正常终态，不该反复重试
-                core.log("[closed] 值班号群不可读（230002），工单应已关闭: %s" % chat_id)
+                # 230002 本身只说明当前身份无法读取；监控须复查工单状态才能跳过。
+                core.log("[warn] 值班号群不可读（230002），需复查工单是否结束")
                 return 8
             raise
         core.log("[chat] 拉到 %d 条聊天记录（含历史页）" % len(msgs))
     if not msgs:
+        if getattr(args, "ticket_context_stdin", False):
+            core.log("[warn] 本轮未读取到值班号聊天，不调用 AI、不生成空报告，交由监控重试")
+            return 14
         core.log("[warn] 该群没有聊天记录，仍会调用 AI（内容为空）")
 
     if not args.no_session:
@@ -525,7 +586,10 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
     report_text = "# %s 值班号问题分析\n\n" % (chat_name or chat_id)
     if ticket:
         report_text += "- 工单: %s\n- 报告人: %s\n" % (ticket.get("ticket_title"), ticket.get("reporter_name"))
-    report_text += "- 群: %s (%s)\n\n---\n\n%s\n" % (chat_name or "-", chat_id, answer)
+    report_text += "- 群: %s (%s)\n" % (chat_name or "-", chat_id)
+    if alert_result and alert_result.incomplete_reason:
+        report_text += "- 告警参考：查询未查全，不能据此判断窗口内无告警。\n"
+    report_text += "\n---\n\n%s\n" % answer
     atomic_text(summary_path, report_text)
 
     if history_mod:

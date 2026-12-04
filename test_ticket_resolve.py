@@ -265,6 +265,87 @@ class WatchResolveTests(unittest.TestCase):
         self.assertEqual(info["ticket_fail_reason"], core.TICKET_FAIL_LOGIN)
 
 
+class TsEscalationTests(unittest.TestCase):
+    no = '51234567'
+    body = '工单编号\nIT-51234567\n表单类型\nIncident\n工单来源\n本地服务台\n创建方式\n手动'
+
+    def read(self, details, evidence):
+        conn = _FakeConn(details)
+        with patch.object(cdp, 'ensure_chrome', return_value=True), \
+                patch.object(cdp, '_pick_page', return_value={'webSocketDebuggerUrl':'ws://fixture'}), \
+                patch.object(cdp, '_Conn', return_value=conn), \
+                patch.object(cdp, '_ts_probe', side_effect=evidence) as probe:
+            return cdp.read_ticket(self.no, timeout=0.08, poll=0.001), [x.args[2] for x in probe.call_args_list]
+
+    def test_confirmed_transfer_rechecks_same_detail(self):
+        meta, calls = self.read([self.body], [{'opened':True}, {'match':True}, None, {'eligible':True}])
+        self.assertEqual(calls, ['inspect','read','restore','verify-detail'])
+        self.assertTrue(meta['no_session']); self.assertEqual(meta['no_session_reason'], 'ts_escalation')
+
+    def test_partial_stale_and_wrong_form_never_skip(self):
+        for text in (self.body.replace('51234567','12345678'), self.body.replace('本地服务台','值班号'),
+                     self.body.replace('Incident','Request'), LOGIN_BODY, ''):
+            with self.subTest(text=text), self.assertRaises((cdp.GlataLoginRequired,cdp.GlataFieldsNotReady,cdp.GlataPageUnavailable)):
+                self.read([text], [])
+
+    def test_positive_session_takes_priority(self):
+        meta, calls = self.read([self.body, self.body + '\n' + SUCCESS_BODY], [])
+        self.assertTrue(meta['chat_id']); self.assertFalse(calls); self.assertNotIn('no_session', meta)
+
+    def test_no_evidence_remains_retryable(self):
+        with self.assertRaises(cdp.GlataFieldsNotReady):
+            self.read([self.body], lambda conn,num,action: {'opened':True} if action=='inspect' else {'match':False})
+
+    def test_watcher_skips_without_ai_or_chat_and_preserves_other_pending(self):
+        source = card(1, ticket=self.no); mid = source['message_id']
+        state = {'seen':[], 'pending':{mid:{'next_retry':0,'retry':3}, 'other':{'next_retry':0,'retry':1}}, 'tasks':{}}
+        meta = {'ticket_no':self.no, 'form_type':'Incident', 'explicit_no_session':True,
+                'no_session':True, 'no_session_reason':'ts_escalation'}
+        with patch.object(core,'_load_ticket_cache',return_value={}), patch.object(core,'_save_ticket_cache') as save_cache, \
+                patch.object(cdp,'read_ticket',return_value=meta), patch.object(watch,'fetch_cards',return_value=[source]), \
+                patch.object(core,'fetch_chat_messages') as chat, patch.object(watch,'start_ai_job') as ai, \
+                patch.object(watch,'save_state'), patch.object(watch,'log') as log, patch.object(core,'log'):
+            watch.process_new(Mock(),None,SimpleNamespace(workers=3),state,{})
+            self.assertIn(mid,state['seen']); self.assertEqual(set(state['pending']),{'other'})
+            self.assertTrue(any('TS 升级' in c.args[0] for c in log.call_args_list))
+            ai.assert_not_called(); chat.assert_not_called(); save_cache.assert_not_called()
+
+    def test_actual_dom_predicate_and_counterexamples(self):
+        # Run the production JS on a privacy-free representation of the observed Glata field/record rows.
+        import json, shutil, subprocess
+        node = shutil.which('node')
+        if not node: self.skipTest('Node.js unavailable for DOM fixture')
+        js = r'''
+const flags=JSON.parse(process.argv[1]);
+const text=s=>({textContent:s,nodeName:'#text',nodeType:3});
+const el=(s,tag='DIV')=>({textContent:s,tagName:tag,nodeName:tag,nodeType:1});
+const p=s=>el(s,'P'); const svg=el('','svg');
+const row=(k,v)=>({children:[el(k),el(v)]});
+const actor=(n,v)=>({...el(n),children:[],parentElement:row(n,v)});
+const base=[row('工单编号',flags.other?'IT-12345678':'IT-51234567'),row('表单类型','Incident'),
+            row('工单来源',flags.source||'本地服务台'),row('创建方式',flags.method||'手动')];
+const d={textContent:'创建时间 更新时间 '+(flags.extra||''),querySelectorAll:q=>q==='div'?
+ [actor('报告人','甲'),actor('创建人',flags.different?'乙':'甲')]:base};
+const dep={childNodes:[text(flags.wrongField?'操作内容：工单描述（':'操作内容：报告人部门（'),svg,text((flags.dept||'IT-EMEA-Technical Services')+'）')]};
+const transfer={childNodes:[text('操作内容：更改经办人（'),...(flags.first?[]:[el('一')]),svg,el('二'),text('）')]};
+const events=[{children:[p('操作：设置字段值'),dep]},{children:[p(flags.noTransfer?'操作：创建群组':'操作：转单'),transfer]}];
+const h={innerText:'共 '+(flags.partial?17:2)+' 条',querySelectorAll:()=>events};
+let selected='操作记录';
+const tabs=['工单明细','操作记录'].map(n=>({...el(n),getAttribute:key=>key==='aria-controls'?n:String(selected===n),click:()=>{selected=n;}}));
+const document={querySelectorAll:()=>tabs,getElementById:n=>n==='工单明细'?d:h};
+const location={pathname:'/ens/engineer/serviceTicket/detail/51234567'};
+'''
+        code = js+'\nconsole.log(JSON.stringify('+cdp._TS_PROBE_JS % ('"51234567"','"read"')+'));'
+        for opts, expected in [({}, True), ({'dept':'IT-Other'},False), ({'wrongField':True},False),
+                               ({'partial':True},False), ({'first':True},False), ({'noTransfer':True},False),
+                               ({'extra':'值班号会话编号'},False), ({'extra':'转人工时间'},False),
+                               ({'other':True},False), ({'source':'值班号'},False), ({'method':'自动'},False),
+                               ({'different':True},False)]:
+            with self.subTest(opts=opts):
+                raw=subprocess.check_output([node,'-e',code,json.dumps(opts)],text=True)
+                self.assertIs((json.loads(raw) or {}).get('match',False),expected)
+
+
 class ReadTicketClassificationTests(unittest.TestCase):
     def _read(self, texts, timeout=1.0, poll=0.01):
         with patch.object(cdp, "ensure_chrome", return_value=True), \

@@ -318,6 +318,115 @@ def parse_fields(text):
     return out
 
 
+# 只读详情/操作记录标签；不打开聊天记录，不在描述/评论全文中搜索 TS。
+_TS_PROBE_JS = r"""((id, action) => {
+  const clean = s => (s || '').trim().toLowerCase();
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const tab = (...names) => tabs.find(e => names.includes(clean(e.textContent)));
+  const detail = tab('工单明细','ticket details','ticket detail','details');
+  const audit = tab('操作记录','operation records','operation log','activity log','operation history');
+  const panel = t => t && document.getElementById(t.getAttribute('aria-controls'));
+  const p = panel(detail), h = panel(audit);
+  if (!p || !audit || !location.pathname.endsWith('/detail/' + id)) return null;
+  const fields = new Map();
+  for (const row of p.querySelectorAll('.ticket-basic-info-content > *')) {
+    if (row.children.length !== 2) continue;
+    fields.set(clean(row.children[0].textContent), clean(row.children[1].textContent));
+  }
+  const get = (...names) => names.map(n => fields.get(n)).find(Boolean) || '';
+  if (get('工单编号','ticket id','ticket number','ticket no.') !== 'it-' + id) return null;
+  if (action === 'restore') { if (audit.getAttribute('aria-selected') === 'true') detail.click(); return null; }
+  const valid = ['手动','manual'].includes(get('创建方式','creation method','creation mode','created by method')) &&
+    ['本地服务台','local service desk'].includes(get('工单来源','ticket source','source')) &&
+    get('表单类型','form type') === 'incident';
+  // 值班号字段哪怕还没有填入有效 ID，也不可据此判定本单不建会话。
+  const full = p.textContent || '';
+  if (!valid || !/创建时间|created at|creation time/i.test(full) ||
+      !/更新时间|updated at|update time/i.test(full) ||
+      /值班号会话编号|转人工时间|Helpdesk Session Chat ID|Transfer to agent at|oc_[0-9a-f]{32}/i.test(full)) return null;
+  if (action === 'verify-detail') return {eligible:detail.getAttribute('aria-selected') === 'true'};
+  if (audit.getAttribute('aria-selected') !== 'true') {
+    if (action === 'inspect' && detail.getAttribute('aria-selected') === 'true') { audit.click(); return {opened:true}; }
+    return null;
+  }
+  const entries = h ? [...h.querySelectorAll('.arco-comment-content')] : [];
+  const total = (h?.innerText || '').match(/共\s*(\d+)\s*条|total\s*[:：]?\s*(\d+)\b/i);
+  if (!total || +(total[1] || total[2]) !== entries.length || !entries.length) return {match:false};
+  const person = (...labels) => {
+    const label = [...p.querySelectorAll('div')].find(e=>!e.children.length && labels.includes(clean(e.textContent)));
+    const row = label?.parentElement;
+    return row?.children.length === 2 ? clean(row.children[1].textContent) : '';
+  };
+  const requester = person('报告人','requester'), creator = person('创建人','created by','creator');
+  if (!requester || /^(?:--?|n\/a|无)$/.test(requester) || requester !== creator) return {match:false};
+  let dept = null, transfer = false;
+  for (const event of entries) {
+    const [op, ...rows] = event.children;
+    if (!op || op.tagName !== 'P') continue;
+    const operation = clean(op.textContent);
+    if (/^(?:操作[：:]\s*转单|operation:\s*(?:transfer|transfer ticket))$/.test(operation)) {
+      for (const r of rows) {
+        const nodes = [...r.childNodes];
+        if (!/^(?:操作内容[：:]\s*更改经办人|operation content:\s*change assignee)\s*[（(]$/i.test((nodes[0]?.textContent || '').trim())) continue;
+        const arrow = nodes.findIndex(n => n.nodeName.toLowerCase() === 'svg');
+        const from = nodes[arrow-1], to = nodes[arrow+1];
+        // 不把“空 → 首位经办人”的初次分派算作转单。
+        if (arrow > 1 && from?.nodeType === 1 && to?.nodeType === 1 && clean(from.textContent)
+            && clean(to.textContent) && clean(from.textContent) !== clean(to.textContent)) transfer = true;
+      }
+    }
+    if (!/^(?:操作[：:]\s*设置字段值|operation:\s*set field value)$/.test(operation)) continue;
+    for (const r of rows) {
+      const nodes = [...r.childNodes];
+      if (!/^(?:操作内容[：:]\s*报告人部门|operation content:\s*requester department)\s*[（(]$/i.test((nodes[0]?.textContent || '').trim())) continue;
+      const arrow = nodes.findIndex(n => n.nodeName.toLowerCase() === 'svg');
+      // 多次改部门、未知结构或缺失目标值都不自动略过。
+      const value = arrow < 0 ? '' : (nodes[arrow+1]?.textContent || '').trim().replace(/[）)]$/, '');
+      const ts = /(?:^|\s*[-/＞>]\s*)(?:technical services|ts|技术服务)(?:$|\s*[-/＞>]\s*)/i.test(value);
+      dept = dept === null ? ts : false;
+    }
+  }
+  return {match:dept === true && transfer};
+})(%s, %s)"""
+
+
+def _ts_probe(conn, ticket_no, action):
+    return conn.ev(_TS_PROBE_JS % (json.dumps(str(ticket_no)), json.dumps(action)))
+
+
+def _ts_no_session(conn, ticket_no, fields, deadline, poll):
+    """只在候选表单查看只读操作记录；回到同一工单并确认仍无会话才接受。"""
+    if (fields.get('ticket_id') != 'IT-' + str(ticket_no) or fields.get('chat_id')
+            or fields.get('transfer_time') or fields.get('_login_page')
+            or (fields.get('form_type') or '').lower() != 'incident'):
+        return False
+    opened = False
+    try:
+        result = _ts_probe(conn, ticket_no, 'inspect')
+        if not isinstance(result, dict) or not result.get('opened'):
+            return None  # 明细可能还在渲染；本轮未打开记录，不把它当成一次证据核验。
+        opened = True
+        stop = min(deadline, time.time() + 5)
+        while time.time() < stop:
+            time.sleep(min(0.25, poll))
+            result = _ts_probe(conn, ticket_no, 'read')
+            if isinstance(result, dict) and result.get('match') is True:
+                break
+        else:
+            return False
+    finally:
+        if opened:
+            _ts_probe(conn, ticket_no, 'restore')
+    # 切换标签页是异步渲染；复查期间如出现会话字段或单号变化都不能跳过。
+    stop = min(deadline, time.time() + 1.5)
+    while time.time() < stop:
+        check = _ts_probe(conn, ticket_no, 'verify-detail')
+        if isinstance(check, dict) and check.get('eligible') is True:
+            return True
+        time.sleep(min(0.25, poll))
+    return False
+
+
 def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
     """打开工单详情页并抽取字段。返回 dict；失败抛对应分类异常。
 
@@ -347,6 +456,8 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
         deadline = time.time() + timeout
         text = ""
         login_hits = 0
+        ts_audit_tried = False
+        candidate_reads = 0
         while time.time() < deadline:
             time.sleep(poll)
             text = conn.ev("document.body.innerText") or ""
@@ -375,7 +486,20 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
                     sys.stderr.write("[ticket] %s chat_id=%s transfer=%s\n"
                                      % (ticket_no, f["chat_id"], f["transfer_time"]))
                 return f
-            # 仅接受页面经确认的明确无会话标记；该字段不由 parse_fields 自行推导。
+            # 缺字段本身不是无会话。连续读到匹配单号的人工 Incident，再核对结构化来源和流转。
+            candidate = (f.get('ticket_id') == 'IT-' + str(ticket_no) and not f.get('chat_id')
+                         and not f.get('transfer_time') and (f.get('form_type') or '').lower() == 'incident'
+                         and re.search(r'(?im)^\s*(?:本地服务台|local service desk)\s*$', text))
+            candidate_reads = candidate_reads + 1 if candidate else 0
+            if not ts_audit_tried and candidate_reads >= 2:
+                outcome = _ts_no_session(conn, ticket_no, f, deadline, poll)
+                ts_audit_tried = outcome is not None
+                if outcome:
+                    f.update(ticket_no=str(ticket_no), url=target, explicit_no_session=True,
+                             no_session=True, no_session_reason='ts_escalation')
+                    f.pop('_login_page', None)
+                    return f
+            # 其他明确无会话的情形沿用原有处理。
             # 关闭/结束但无会话号、或字段不全，都落到下面的 FieldsNotReady 重试。
             if f.get("explicit_no_session"):
                 f["ticket_no"] = str(ticket_no)

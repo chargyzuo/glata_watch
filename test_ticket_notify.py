@@ -90,7 +90,7 @@ class NotifyTests(unittest.TestCase):
     def test_all_includes_alert_but_not_other_or_plain_messages(self):
         c=FakeClient();m=self.manager('all',c)
         m.observe([card(1)])
-        m.observe([card(2),card(3,'你有一条告警'),card(4,mine=False),card(5,'普通消息')])
+        m.observe([card(2),card(3,'你有一条告警',ticket='51234568'),card(4,mine=False),card(5,'普通消息')])
         m.poll();m.poll();m.poll()
         self.assertEqual(len(c.sent),2);self.assertEqual(len(c.urgents),2)
         m.observe([card(2),card(3,'你有一条告警')]);m.poll()
@@ -116,8 +116,53 @@ class NotifyTests(unittest.TestCase):
         m.observe([card(1)]);m.observe([card(2)]);m.poll();m.close()
         m2=self.manager('human',c);m2.observe([card(1),card(2),card(3)])
         m2.poll();self.assertEqual(len(c.sent),1)
-        m2.observe([card(4)]);m2.confirm_manual(card(4),{'ticket_metadata_loaded':True,'form_type':'Request'})
+        fresh = card(4, ticket='51234568')
+        m2.observe([fresh]);m2.confirm_manual(fresh,{'ticket_metadata_loaded':True,'form_type':'Request'})
         m2.poll();self.assertEqual(len(c.sent),2)
+
+    def test_same_ticket_two_queued_cards_only_one_delivery(self):
+        c = FakeClient()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        m = self.manager('all', c, pool)
+        first, second = card(2), card(3, '你有一条告警')
+        m.observe([card(1)])
+        m.observe([first, second])
+        m.poll(); m.close()
+        self.assertEqual(len(c.sent), 1)
+        self.assertEqual(len(c.urgents), 1)
+        saved = json.loads(m.path.read_text())
+        self.assertEqual(set(saved['ticket_claims']), {'51234567'})
+        self.assertEqual({v['status'] for v in saved['entries'].values()}, {'done', 'duplicate_ticket'})
+
+    def test_legacy_attempt_survives_history_compaction_and_mode_switch(self):
+        path = self.root / 'state.json'
+        entries = {'om_old': {'status': 'urgent_inflight', 'ticket_no': 'IT-51234567'}}
+        entries.update({'om_history%d' % n: {'status': 'filtered_alert'} for n in range(1000)})
+        path.write_text(json.dumps({'cursor': 1, 'entries': entries}))
+        c = FakeClient()
+        m = self.manager('all', c)
+        self.assertNotIn('om_old', m.state['entries']); m.close()
+        m = self.manager('human', c)
+        newest = card(2)
+        m.observe([card(1)]); m.observe([newest])
+        m.confirm_manual(newest, {'ticket_metadata_loaded': True, 'form_type': 'Request'})
+        m.poll(); m.close()
+        self.assertEqual(m.state['entries'][newest['message_id']]['status'], 'duplicate_ticket')
+        self.assertEqual(c.urgents, [])
+
+    def test_no_number_is_not_notified(self):
+        c = FakeClient(); m = self.manager('all', c)
+        m.observe([card(1)]); missing = card(2, ticket='missing')
+        m.observe([missing]); m.poll()
+        self.assertEqual(m.state['entries'][missing['message_id']]['status'], 'skipped_no_ticket')
+        self.assertEqual(c.sent, [])
+
+    def test_no_delivery_before_claim_persists(self):
+        c = FakeClient(); m = self.manager('all', c)
+        m.observe([card(1)]); m.observe([card(2)])
+        with patch.object(m, '_save', side_effect=OSError('synthetic disk error')):
+            m.poll(); m.poll()
+        self.assertEqual(c.sent, []); self.assertEqual(c.urgents, [])
 
     def test_uncertain_phone_not_automatically_retried(self):
         c=FakeClient(NotifyError('timeout',uncertain=True));m=self.manager('all',c)

@@ -518,14 +518,20 @@ class RuntimeHistoryGateTests(ModelConfigFixture, unittest.TestCase):
         self.assertTrue(self._summary_path().exists())
         self.assertIn("om_acc1", self._summary_path().read_text(encoding="utf-8"))
 
+    def test_report_labels_incomplete_alert_query(self):
+        result = ai.ahw.ReferenceResult(incomplete_reason="synthetic timeout")
+        rc, _ = self._drive_analyze("plain conclusion", result)
+        self.assertEqual(rc, 0)
+        self.assertIn("查询未查全，不能据此判断窗口内无告警", self._summary_path().read_text())
+
     def test_retrieval_pushes_start_end_to_cli(self):
         self.write({"alert_history_days": 7})
         calls = []
 
         class FakeRunner:
-            def call(self, cmd):
+            def call(self, cmd, *, timeout):
                 calls.append(list(cmd))
-                return {"data": {"messages": []}}
+                return {"data": {"messages": [], "has_more": False}}
 
         with patch.object(ai, "ALERT_REFERENCE_CHAT_ID", "oc_alert_fixture0000000000000000"):
             block, result = ai._fetch_alert_references(
@@ -739,8 +745,8 @@ class T0FixedWindowTests(ModelConfigFixture, unittest.TestCase):
         captured = {}
 
         class FakeRunner:
-            def call(self, cmd):
-                return {"data": {"messages": []}}
+            def call(self, cmd, *, timeout):
+                return {"data": {"messages": [], "has_more": False}}
 
         original_build_window = ai.ahw.build_window
 

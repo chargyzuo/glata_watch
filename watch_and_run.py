@@ -23,13 +23,16 @@ import datetime
 import fcntl
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import read_oncall_chat as core
-from ai_task_guard import task_key, atomic_text, read_json, StateError
+from ai_task_guard import task_key, atomic_text, read_json, StateError, completed_report
 from project_config import get_ai_model, get_startup_settings, is_valid_model_name
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +43,7 @@ PY = sys.executable or "python3"
 
 RETRY_MAX = 6        # 定位不到值班号群时最多重试次数
 RETRY_GAP = 300      # 每次重试间隔（秒），等 Glata 把人拉进群
+RETRY_CARD_BATCH = 12  # 一轮只按 ID 补取少量已登记的旧卡片，不翻查无关历史。
 
 
 _idle_rounds = 0   # 连续空转轮数，用于日志降频
@@ -118,7 +122,8 @@ def locate_group(runner, card, cache):
 
     tno = info.get("ticket_no")
     if tno:
-        tmeta = core.ticket_info(tno)
+        # 积压工单重新核对当前页面，不能续用旧轮次的会话或关闭状态。
+        tmeta = core.ticket_info(tno, force=True) if card.get("_retry") else core.ticket_info(tno)
         if tmeta:
             info.update(ticket_metadata_loaded=True,
                         form_type=(tmeta.get("form_type") or "").strip(),
@@ -131,6 +136,7 @@ def locate_group(runner, card, cache):
             info["session_end_time"] = tmeta.get("session_end_time")
             info["closed"] = bool(tmeta.get("closed"))
             info["closure_type"] = tmeta.get("closure_type")
+            info["no_session_reason"] = tmeta.get("no_session_reason")
             return None, cache, info, "resolved_no_session"
         if tmeta and tmeta.get("chat_id"):
             info["transfer_time"] = tmeta.get("transfer_time")
@@ -153,7 +159,7 @@ def locate_group(runner, card, cache):
 
 # ---------- 后台 AI 任务 ----------
 
-def start_ai_job(chat_id, args, since=None, analysis_key=None):
+def start_ai_job(chat_id, args, since=None, analysis_key=None, ticket=None):
     """把阶段3 拉成独立后台进程，主循环不再等它。输出落 ai-<chat>-<时间>.log。"""
     cmd = [PY, AI_SCRIPT, "--chat-id", chat_id]
     if analysis_key:
@@ -171,8 +177,22 @@ def start_ai_job(chat_id, args, since=None, analysis_key=None):
     tag = datetime.datetime.now().strftime("%H%M%S")
     log_path = os.path.join(LOG_DIR, "ai-%s-%s.log" % (chat_id, tag))
     fh = open(log_path, "w", encoding="utf-8")
-    p = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, text=True,
-                         start_new_session=True, cwd=BASE_DIR)
+    try:
+        if ticket:
+            context = {k: str(ticket[k])[:1024] for k in ("ticket_no", "ticket_title", "reporter_name")
+                       if ticket.get(k)}
+            cmd.append("--ticket-context-stdin")
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as metadata:
+                json.dump(context, metadata, ensure_ascii=False)
+                metadata.seek(0)
+                p = subprocess.Popen(cmd, stdin=metadata, stdout=fh, stderr=subprocess.STDOUT,
+                                     text=True, start_new_session=True, cwd=BASE_DIR)
+        else:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                                 text=True, start_new_session=True, cwd=BASE_DIR)
+    except Exception:
+        fh.close()
+        raise
     return {"p": p, "fh": fh, "log_path": log_path, "chat_id": chat_id,
             "task_key": analysis_key, "report_key": analysis_key or chat_id,
             "started": time.time(), "forced": False}
@@ -185,11 +205,12 @@ def collect_jobs(jobs, state, args):
         if rc is None:
             if time.time() - j["started"] > args.timeout + 180:
                 log("[timeout] %s 超过 %ds 未结束，终止" % (j["chat_id"], args.timeout + 180))
-                try:
-                    j["p"].kill()
-                except Exception:
-                    pass
                 j["forced"] = True
+                try:
+                    # 子任务以独立进程组启动；同时停止同组 CLI，避免残留导致下次重复执行。
+                    os.killpg(j["p"].pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 rc = j["p"].poll()
                 if rc is None:
                     continue
@@ -203,26 +224,34 @@ def collect_jobs(jobs, state, args):
         elapsed = time.time() - j["started"]
         key = j.get("task_key") or state["pending"].get(mid, {}).get("task_key")
         task = state.setdefault("tasks", {}).get(key)
+        done = rc == 0 and not j["forced"]
+        report = None
+        if key and (done or j["forced"]):
+            try:
+                report = completed_report(core.ONCALL_DIR, key)
+            except (StateError, OSError):
+                log("[warn] 分析完成凭据无法核验，未标记完成")
+            done = bool(report)
+            if rc == 0 and not done:
+                rc = 10
         if task:
-            task["status"] = "done" if rc in (0, 8) and not j["forced"] else "retry"
-        if rc == 8:
-            # 值班号群 230002 = 群已关闭/成员已被移出，工单 resolve 后的正常终态
-            log("[skip] %s 值班号群不可读（工单已关闭），不再重试" % j["chat_id"])
-            if mid not in state["seen"]:
-                state["seen"].append(mid)
-            state["pending"].pop(mid, None)
-        elif rc == 0 and not j["forced"]:
+            task["status"] = "done" if done else "retry"
+        if done:
             log("[done] %s 分析完成，耗时 %.1fs" % (j["chat_id"], elapsed))
             if mid not in state["seen"]:
                 state["seen"].append(mid)
             state["pending"].pop(mid, None)
             log("[file] %s" % os.path.join(core.ONCALL_DIR, "%s_summary.md" % j.get("report_key", j["chat_id"])))
-        elif rc == 9:
-            # 重启监控时旧独立AI可能还活着，同任务锁阻止第二次调用；只等待，不耗失败次数。
+        elif rc in (8, 9) and not j["forced"]:
             previous = state["pending"].get(mid, {})
-            state["pending"][mid] = dict(previous, next_retry=time.time() + 10)
+            wait = 10 if rc == 9 else RETRY_GAP
+            state["pending"][mid] = dict(previous, next_retry=time.time() + wait,
+                                         fail_reason="group_unreadable" if rc == 8 else "task_busy")
             state["pending"][mid].pop("state", None)
-            log("[wait] 同一轮工单的旧 AI 仍在运行，10s 后检查，不重复调用")
+            if rc == 8:
+                log("[pending] 值班号群暂不可读（230002），%ds 后复查工单页面；不标记完成、不扣失败次数" % wait)
+            else:
+                log("[wait] 同一轮工单的旧 AI 仍在运行，10s 后检查，不重复调用")
         else:
             n = state["pending"].get(mid, {}).get("retry", 0) + 1
             log("[fail] %s 分析失败 (rc=%s, %.1fs)，第 %d 次，日志 %s"
@@ -243,48 +272,87 @@ def collect_jobs(jobs, state, args):
 
 # ---------- 主循环 ----------
 
+def recover_retry_cards(runner, state, retry_ids, current_ids, now):
+    """按已登记的消息 ID 找回翻出最新页的卡片，不喂给提醒器。"""
+    pending = state["pending"]
+    missing = sorted(set(retry_ids) - current_ids,
+                     key=lambda mid: (pending[mid].get("next_retry", 0), mid))[:RETRY_CARD_BATCH]
+    if not missing:
+        return []
+    mids = [mid for mid in missing if re.fullmatch(r"om_[A-Za-z0-9_]+", mid)]
+    cards = []
+    try:
+        if mids:
+            response = runner.call(["im", "+messages-mget", "--message-ids", ",".join(mids),
+                                    "--no-reactions", "--format", "json"], timeout=25)
+            allowed = set(mids)
+            cards = [m for m in response["data"]["messages"] if isinstance(m, dict)
+                     and m.get("message_id") in allowed and m.get("chat_id") == core.CHAT_ID
+                     and not m.get("deleted") and core.is_target_card(m)]
+    except Exception as exc:
+        log("[warn] 暂时无法按 ID 补取待重试卡片（%s），保留原重试次数" % type(exc).__name__)
+    found = {m["message_id"] for m in cards}
+    if found:
+        log("[recover] 按消息 ID 取回 %d 张已登记卡片，不补发提醒" % len(found))
+    unavailable = set(missing) - found
+    if unavailable:
+        for mid in unavailable:
+            pending[mid]["next_retry"] = now + RETRY_GAP
+        save_state(state)
+        log("[pending] %d 张旧卡片暂不可复核，保留待重试、%ds 后再查" % (len(unavailable), RETRY_GAP))
+    return cards
+
+
+def retry_is_due(mid, row, seen, jobs, now):
+    return (mid not in seen and mid not in jobs and row.get("state") != "running"
+            and row.get("next_retry", 0) <= now
+            and (row.get("fail_reason") in (core.TICKET_FAIL_LOGIN, "group_unreadable", "report_state_invalid")
+                 or row.get("retry", 0) < RETRY_MAX))
+
+
 def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=None):
     """处理所有未处理的卡片；baseline_only=True 时只登记不执行。"""
     global _idle_rounds
-    cards = fetch_cards(runner, notifier=notifier)
-    if not cards:
-        _idle_rounds += 1
-        if _idle_rounds == 1 or _idle_rounds % 30 == 0:
-            log("[scan] 空闲 %d 轮，Glata 群最新一页没有 @%s 的工单卡片"
-                % (_idle_rounds, core.TARGET_USER_NAME))
-        return cache
-
+    try:
+        cards = fetch_cards(runner, notifier=notifier)
+    except Exception:
+        # 当最新页暂不可读时，已登记且到期的卡片仍可走独立的按 ID 读取。
+        now = time.time()
+        if baseline_only or not any(retry_is_due(mid, row, state["seen"], jobs, now)
+                                    for mid, row in state["pending"].items()):
+            raise
+        log("[warn] 最新页读取失败；本轮仅复核到期的已登记卡片")
+        cards = []
+    seen_ids = set(state["seen"])
+    current_ids = {c.get("message_id") for c in cards}
     todo = [c for c in cards
-            if c.get("message_id") not in state["seen"]
+            if c.get("message_id") not in seen_ids
             and c.get("message_id") not in state["pending"]
             and c.get("message_id") not in jobs]
     # 之前待定（Glata 还没拉进群）的卡片，到重试时间才重新尝试；正在后台跑的不重投
     now = time.time()
     retry_ids = [k for k, v in state["pending"].items()
-                 if v.get("state") != "running"
-                 and v.get("next_retry", 0) <= now
-                 # 登录失效属外部依赖，单独计数，不受定位预算上限约束
-                 and (v.get("fail_reason") == core.TICKET_FAIL_LOGIN
-                      or v.get("retry", 0) < RETRY_MAX)
-                 and k not in jobs]
-    retry_cards = [c for c in cards if c.get("message_id") in retry_ids]
-    by_id = {}
-    for c in todo + retry_cards:
-        by_id[c.get("message_id")] = c
-    todo = sorted(by_id.values(), key=core.position, reverse=True)
-
+                 if retry_is_due(k, v, seen_ids, jobs, now)]
     if baseline_only:
         state["seen"] = list({c.get("message_id") for c in cards} | set(state["seen"]))
         save_state(state)
         log("[baseline] 已登记 %d 张存量卡片，只处理之后新到的" % len(cards))
         return cache
 
+    retry_cards = [c for c in cards if c.get("message_id") in retry_ids]
+    recovered = recover_retry_cards(runner, state, retry_ids, current_ids, now)
+    due_ids = set(retry_ids)
+    recovered_ids = {c["message_id"] for c in recovered}
+    by_id = {c["message_id"]: dict(c, _retry=True) if c["message_id"] in due_ids else c
+             for c in todo + retry_cards + recovered}
+    todo = sorted(by_id.values(), key=core.position, reverse=True)
+
     if not todo:
         _idle_rounds += 1
         # 空转日志降频：2 秒一轮的话每秒都写会把日志撑到几十 MB
         if _idle_rounds == 1 or _idle_rounds % 30 == 0:
             log("[scan] 空闲 %d 轮，无新卡片（最新 %s）"
-                % (_idle_rounds, cards[0].get("create_time") or "-"))
+                % (_idle_rounds, (cards[0].get("create_time") if cards else None) or "-"))
         return cache
 
     _idle_rounds = 0
@@ -295,7 +363,7 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
         log("[card] ---- %s | %s ----" % (card.get("create_time"), mid))
         try:
             group, cache, info, err = locate_group(runner, card, cache)
-            if notifier:
+            if notifier and mid not in recovered_ids:
                 try:
                     notifier.confirm_manual(card, info)
                     notifier.poll()
@@ -315,15 +383,20 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                 save_state(state)
                 continue
             if err == "resolved_no_session":
-                log("[skip] %s 页面明确标记无活跃值班号会话，不重试"
-                    % info.get("ticket_no"))
+                why = ("TS 升级、无值班号" if info.get("no_session_reason") == "ts_escalation"
+                       else "页面明确标记无活跃值班号会话")
+                log("[skip] %s %s，不查聊天、不启动分析、不重试" % (info.get("ticket_no"), why))
                 state["seen"].append(mid)
                 state["pending"].pop(mid, None)
                 save_state(state)
                 continue
             if group and info.get("closed"):
-                log("[skip] %s 工单已结束（%s），值班号群已关闭，不再拉取"
+                log("[skip] %s 工单页已有结束标记（%s），不再拉取值班号"
                     % (info.get("ticket_no"), info.get("closure_type") or "-"))
+                key = state["pending"].get(mid, {}).get("task_key")
+                entry = state.setdefault("tasks", {}).get(key)
+                if entry and entry.get("owner") == mid and entry.get("status") == "retry":
+                    entry["status"] = "skipped_closed"
                 state["seen"].append(mid)
                 state["pending"].pop(mid, None)
                 save_state(state)
@@ -339,13 +412,9 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                     # 授权失效是外部登录态问题，不是工单本身无会话：单独认证计数，
                     # 不增长定位预算、不 giveup、不入 seen；登录恢复后随下一轮正常重试。
                     auth_n = prev.get("auth_retry", 0) + 1
-                    state["pending"][mid] = {
-                        "retry": prev.get("retry", 0),
-                        "auth_retry": auth_n,
-                        "at": card.get("create_time"),
-                        "next_retry": time.time() + RETRY_GAP,
-                        "fail_reason": reason,
-                    }
+                    state["pending"][mid] = dict(prev, retry=prev.get("retry", 0), auth_retry=auth_n,
+                                                 at=card.get("create_time"), next_retry=time.time() + RETRY_GAP,
+                                                 fail_reason=reason)
                     log("[auth] 工单页登录态失效，认证等待第 %d 次（不计入定位预算），%ds 后重试"
                         % (auth_n, RETRY_GAP))
                 else:
@@ -357,9 +426,9 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                         state["seen"].append(mid)
                         state["pending"].pop(mid, None)
                     else:
-                        state["pending"][mid] = {"retry": n, "at": card.get("create_time"),
-                                                 "next_retry": time.time() + RETRY_GAP,
-                                                 "fail_reason": reason}
+                        state["pending"][mid] = dict(prev, retry=n, at=card.get("create_time"),
+                                                     next_retry=time.time() + RETRY_GAP, fail_reason=reason)
+                        state["pending"][mid].pop("auth_retry", None)
                         log("[pending] %s，第 %d 次，%ds 后重试" % (label, n, RETRY_GAP))
                 save_state(state)
                 continue
@@ -374,7 +443,25 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
             analysis_key = task_key(info.get("ticket_no"), info.get("transfer_time"), chat_id, since)
             tasks = state.setdefault("tasks", {})
             existing = tasks.get(analysis_key)
-            if existing and (existing.get("owner") != mid or existing.get("status") in ("done", "giveup")):
+            # 进程可能在报告落盘后、回收前退出。凭据有效才直接复用，不重新启动模型。
+            try:
+                report = completed_report(core.ONCALL_DIR, analysis_key)
+            except (StateError, OSError):
+                previous = state["pending"].get(mid, {})
+                state["pending"][mid] = dict(previous, next_retry=time.time() + RETRY_GAP,
+                                             fail_reason="report_state_invalid")
+                log("[pending] 工单 %s 报告凭据不可核验，保留待处理、不重跑 AI"
+                    % (info.get("ticket_no") or "-"))
+                save_state(state)
+                continue
+            if report:
+                tasks[analysis_key] = {"owner": (existing or {}).get("owner") or mid, "status": "done"}
+                state["seen"].append(mid)
+                state["pending"].pop(mid, None)
+                log("[dedup] 工单 %s 已有校验通过的报告，不重跑 AI" % (info.get("ticket_no") or "-"))
+                save_state(state)
+                continue
+            if existing and (existing.get("owner") != mid or existing.get("status") in ("done", "giveup", "skipped_closed")):
                 if mid not in state["seen"]:
                     state["seen"].append(mid)
                 state["pending"].pop(mid, None)
@@ -389,7 +476,7 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                     % (len(jobs), args.workers, chat_id))
                 continue
             previous_retry = state["pending"].get(mid, {}).get("retry", 0)
-            j = start_ai_job(chat_id, args, since=since, analysis_key=analysis_key)
+            j = start_ai_job(chat_id, args, since=since, analysis_key=analysis_key, ticket=info)
             j["task_key"] = analysis_key
             j["report_key"] = analysis_key
             jobs[mid] = j
@@ -484,13 +571,12 @@ def main():
     state = load_state()
     jobs = {}      # message_id -> 后台分析进程
 
-    # 上次异常退出时可能留下 state=running 的条目（进程已死但没回收），这里恢复成可重试
+    # 监控重启不等于分析失败：有效凭据会直接复用，旧进程仍在运行则由任务锁拦截。
     for k, v in list(state["pending"].items()):
         if v.get("state") == "running":
             v.pop("state", None)
-            v["retry"] = v.get("retry", 0) + 1
             v["next_retry"] = 0
-            log("[recover] 上次未跑完的卡片 %s 重新入队（第 %d 次）" % (k, v["retry"]))
+            log("[recover] 上次尚未回收的卡片 %s 重新检查（保留失败次数）" % k)
     save_state(state)
 
     first_round = True

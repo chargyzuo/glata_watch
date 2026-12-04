@@ -58,8 +58,8 @@ class WindowBuildTest(unittest.TestCase):
         w = ahw.build_window(CHAT_ID, days=3, now=NOW)
         params = w.server_range_params()
         self.assertEqual(params["chat_id"], CHAT_ID)
-        self.assertIn("start", params)
-        self.assertIn("end", params)
+        self.assertEqual(params["start"], "2026-11-22T12:00:00+08:00")
+        self.assertEqual(params["end"], "2026-11-25T12:00:00+08:00")
         self.assertIn(params["start"], w.cli_range_args())
         self.assertIn("--start", w.cli_range_args())
         self.assertIn("--end", w.cli_range_args())
@@ -86,6 +86,48 @@ class WindowBuildTest(unittest.TestCase):
         self.assertAlmostEqual(ahw.parse_epoch(str(int(NOW * 1000))), NOW, places=3)
         iso = datetime.datetime.fromtimestamp(NOW, TZ).isoformat()
         self.assertAlmostEqual(ahw.parse_epoch(iso), NOW, places=3)
+
+
+class AlertPaginationTest(unittest.TestCase):
+    def setUp(self):
+        import oncall_ai_summary
+        from unittest.mock import Mock
+        self.read = oncall_ai_summary._read_alert_window
+        self.window = ahw.build_window(CHAT_ID, days=3, now=NOW)
+        self.runner = Mock()
+
+    @staticmethod
+    def page(rows, token=None):
+        return {'data': {'messages': rows, 'has_more': token is not None, 'page_token': token}}
+
+    def test_complete_pages_preserve_source_filter_wrong_group_and_recalled(self):
+        first = dict(make_msg('om_first', epoch=NOW), message_app_link='https://example.invalid/source')
+        recalled = dict(make_msg('om_recalled', epoch=NOW), deleted=True)
+        wrong = make_msg('om_wrong', epoch=NOW, chat_id='oc_other')
+        last = make_msg('om_last', epoch=NOW)
+        self.runner.call.side_effect = [self.page([first], 'cursor'), self.page([first, recalled, wrong, last])]
+        rows, error = self.read(self.runner, self.window)
+        self.assertIsNone(error)
+        self.assertEqual([m['message_id'] for m in rows], ['om_first', 'om_last'])
+        self.assertEqual(rows[0]['url'], first['message_app_link'])
+        for entry in self.runner.call.call_args_list:
+            self.assertLessEqual(entry.kwargs['timeout'], 12)
+            self.assertIn('2026-11-22T12:00:00+08:00', entry.args[0])
+            self.assertIn('2026-11-25T12:00:00+08:00', entry.args[0])
+        self.assertEqual(self.runner.call.call_args.args[0][-2:], ['--page-token', 'cursor'])
+
+    def test_partial_page_failure_retains_rows_not_complete(self):
+        first = make_msg('om_first', epoch=NOW)
+        self.runner.call.side_effect = [self.page([first], 'next'), TimeoutError()]
+        rows, error = self.read(self.runner, self.window)
+        self.assertEqual([m['message_id'] for m in rows], ['om_first'])
+        self.assertTrue(error)
+
+    def test_repeated_cursor_and_page_limit_are_not_complete(self):
+        self.runner.call.return_value = self.page([], 'same')
+        self.assertIn('重复', self.read(self.runner, self.window)[1])
+        self.assertEqual(self.runner.call.call_count, 2)
+        self.assertIn('上限', self.read(self.runner, self.window, page_limit=1)[1])
 
 
 class ClipBoundaryTest(unittest.TestCase):

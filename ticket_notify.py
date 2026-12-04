@@ -214,12 +214,24 @@ class NotificationManager:
                 raise NotifyError("提醒状态文件损坏：停止启动以避免重复拨打；请先检查 .notify_state.json") from None
         else:
             self.state = {"cursor": 0, "entries": {}}
-        for entry in self.state["entries"].values():
+        # 永久保留已尝试投递的工单号，即使卡片明细被压缩也不能重拨。
+        claims = self.state.setdefault("ticket_claims", {})
+        if not isinstance(claims, dict):
+            raise NotifyError("工单提醒去重索引无效；停止以避免重复拨打")
+        for mid, entry in self.state["entries"].items():
+            number = self._number(entry.get("ticket_no"))
+            if number and entry.get("status") in ("done", "failed", "uncertain", "sending", "sent", "urgent_inflight"):
+                claims.setdefault(number, mid)
             if entry.get("status") in ("sending", "sent", "urgent_inflight"):
                 entry["status"] = "uncertain"
             elif entry.get("status") in ("queued", "awaiting_classification"):
                 entry["status"] = "skipped_restart"
         self._save()
+
+    @staticmethod
+    def _number(value):
+        match = re.fullmatch(r"(?:IT-)?([0-9]+)", str(value or "").strip(), re.I)
+        return match.group(1) if match else None
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,9 +276,19 @@ class NotificationManager:
                     continue
                 info = self.core.parse_card(card.get("content", ""), card.get("mentions") or [])
                 dirty = True
-                self.state["entries"][mid] = {
-                    "status": "queued" if self.mode == "all" else "awaiting_classification",
-                    "ticket_no": info.get("ticket_no"), "created_at": time.time()}
+                number = self._number(info.get("ticket_no"))
+                status = "queued" if self.mode == "all" else "awaiting_classification"
+                if not number:
+                    status = "skipped_no_ticket"
+                elif self.mode == "all" and number in self.state["ticket_claims"]:
+                    status = "duplicate_ticket"
+                self.state["entries"][mid] = {"status": status, "ticket_no": number, "created_at": time.time()}
+                if status == "skipped_no_ticket":
+                    self.log("[notify] 卡片无可核对工单号，不发消息或电话")
+                    continue
+                if status == "duplicate_ticket":
+                    self.log("[notify] 工单 %s 已尝试提醒，本次不重复" % number)
+                    continue
                 self.log("[notify] 检测到新%s，工单 %s，%s" %
                          ("告警卡片" if alert else "工单卡片", info.get("ticket_no") or "未带单号",
                           "等待异步提醒" if self.mode == "all" else "等待工单页确认人工类型"))
@@ -299,7 +321,7 @@ class NotificationManager:
                         future.result()
                     except Exception:
                         self.log("[notify_error] 提醒工作线程异常，未重复拨打")
-            for mid, entry in self.state["entries"].items():
+            for mid, entry in list(self.state["entries"].items()):
                 if len(self._futures) >= 2:
                     break
                 if entry.get("status") == "queued" and mid not in self._futures:
@@ -307,12 +329,24 @@ class NotificationManager:
 
     def _deliver(self, mid):
         with self._lock:
-            entry = self.state["entries"][mid]
+            entry = self.state["entries"].get(mid)
+            if not entry or entry.get("status") != "queued":
+                return
+            ticket_no = self._number(entry.get("ticket_no"))
+            claims = self.state["ticket_claims"]
+            if not ticket_no or ticket_no in claims:
+                entry["status"] = "duplicate_ticket" if ticket_no else "skipped_no_ticket"
+                self._save()
+                if ticket_no:
+                    self.log("[notify] 工单 %s 已尝试提醒，本次不重复" % ticket_no)
+                return
+            # 单一监控进程内，两个线程以同一工单号原子抢占，并先持久化再发出任何请求。
+            claims[ticket_no] = mid
             entry["status"] = "sending"
-            self._save()  # 必须成功落盘后才允许有外部副作用。
-            ticket_no = entry.get("ticket_no") or "未带单号"
+            self._save()
         try:
-            key = "glata-at-" + hashlib.sha256((self.client.app_id + self.client.chat_id + mid).encode()).hexdigest()[:32]
+            identity = "|".join((self.client.app_id, self.client.chat_id, ticket_no))
+            key = "glata-at-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
             message_id, target = self.client.send(key)
             with self._lock:
                 entry.update(status="sent", message_id=message_id)
