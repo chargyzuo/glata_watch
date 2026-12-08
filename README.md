@@ -124,7 +124,7 @@ python3 deploy_check.py              # 只读探测并打印配置建议
 python3 deploy_check.py --preflight  # 不显示真实值；验证固定 CLI 的本人及 Glata 可读性
 ```
 
-`start.sh` 在启动浏览器与监控之前执行 `--preflight`。用户授权缺失、本人配置不一致、Glata 读取失败都停止启动；授权过期后需正常重新 OAuth，不改监听 ID、不复制临时 token、不清去重状态。更换 CLI 应用后重新取本人 ID，本机主 ID 要与该 CLI 查询结果一致。
+`start.sh` 在启动监控前分别检查飞书 CLI 的本人授权和 Glata 专用浏览器的网页授权。CLI 令牌失效才需要重新 OAuth；仅 Glata 网页要求授权时不重登 CLI。不改监听 ID、不复制临时 token、不清去重状态。更换 CLI 应用后，配置的本人 ID 要与新 CLI 查询结果一致。
 
 ### 其他运行配置
 
@@ -138,15 +138,7 @@ python3 deploy_check.py --preflight  # 不显示真实值；验证固定 CLI 的
 
 ## 浏览器后台与登录
 
-日常默认无窗口 Chrome，复用原专用 profile；已有在线浏览器保守复用，不强行重启。**飞书 CLI 授权不等于 Glata 网页登录**。首次或登录过期时：
-
-```bash
-bash stop.sh --all
-GLATA_BROWSER_MODE=headed python3 cdp_client.py --ensure-browser
-# 在专用窗口访问 Glata，由本人完成登录验证
-python3 cdp_client.py --stop-browser
-bash start.sh  # 或需要的 -at / -at all
-```
+日常优先用无窗口 Chrome 预检。**飞书 CLI 授权和 Glata 网页授权是两回事。** `bash start.sh` 优先验证近期本人卡片的工单详情，不把旧接待页当成已授权。需要授权时，本机交互终端会在监控专用 Chrome 中另开临时窗口，请核对应用和账号后本人确认。工单回跳后，脚本在同一 Chrome 进程的监控窗口复检，通过才关闭临时授权窗口并启动监控，不退出 Chrome、不重新启动 headless。复检失败或超时会保留授权窗口；如果在临时窗口另开了其他标签，脚本不会关闭它们。默认最小化保留下来的监控窗口。`bash start.sh --diagnose` 只检查现有页面，不打开窗口、不启动监控。
 
 后台/有窗口模式不能同时使用同一个 profile。停止不删除 profile；不导出 cookie、不复制他人的登录数据。CDP 只绑定本机地址，不能向公网开放调试端口。
 
@@ -165,6 +157,8 @@ python3 ticket_notify.py --check  # 仅鉴权、读成员、确认目标；不�
 默认模型保持 `DeepSeek V4.1 Flash`，唯一默认值定义在 `project_config.py`。可在 `config.local.json` 用 `ai_model` 指定模型；优先级：CLI `--model` 显式传参 > 配置 `ai_model` > 内置默认。模型名仅允许字母数字与空格 `. / _ - + :`，空值、非法字符或目录不可用会明确报错，不静默回退默认。提示词要求浓缩问题与补充信息各不超过 100 字，先找内部资料，未找到再查互联网；字数由模型生成，尚无自动逐项字数验收。
 
 聊天记录是输入主体；OpenAPI 不可见的 Copilot 摘要不补造。截图使用 macOS Vision OCR，失败时尝试 Tesseract；OCR 存在误识别和长度裁剪，图片占位符不能被当作已识别文字。
+
+从工单分析创建的会话中明确追问“查看本工单值班号最新消息”时，提示词指向 `read_ticket_chat.py` 的固定工单入口。它在本机核验工单轮次、豆包会话绑定和飞书本人身份后，只查询该工单的飞书会话；不使用 OnCall 读工单群，不发消息、不下载附件、不改权限。默认取窗口内最近 20 条，最多 50 条，结果指明是否受限；首次分析和自动重试不会因此额外读取。如果续聊所在设备没有本机执行能力、映射失效或飞书拒绝读取，就按实际错误说明，不能把旧快照说成实时数据。旧会话的提示词不会自动更新。
 
 配置告警参考群后，每次分析由程序按 `alert_history_days` 向前滚动设置起止时间，使用本人权限限时分页读取，再筛选直接相关告警供模型引用。查询未查全会在报告头部注明，不能当作完整窗口无相关结果。未通过时窗与相关性筛选的告警不能引用；模型输出仍需人工审阅，不自动执行网络配置或回复客户。
 

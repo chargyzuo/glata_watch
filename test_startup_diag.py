@@ -66,6 +66,10 @@ class LarkIdentityTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
+    def setUp(self):
+        model = patch.object(diag.project_config, 'get_ai_model', return_value=diag.DEFAULT_MODEL)
+        model.start(); self.addCleanup(model.stop)
+
     def _run(self, stdout="", rc=0):
         return subprocess.CompletedProcess([], rc, stdout=stdout, stderr="")
 
@@ -215,10 +219,9 @@ class OrchestrationTests(unittest.TestCase):
              patch.object(diag, "check_doubao_model", return_value=diag.Check("模型", "ok", "")), \
              patch.object(diag, "existing_process",
                           return_value={"monitor": [{"pid": 123, "cmd": "watch_and_run.py"}],
-                                         "ai_jobs": [], "browser_lines": []}), \
-             patch.object(diag, "_watch_pid_valid", return_value=123):
+                                         "ai_jobs": [], "browser_lines": []}):
             code, checks = diag.run_preflight()
-        self.assertEqual(code, diag.EXIT_OK)
+        self.assertEqual(code, diag.EXIT_CONFLICT)
         self.assertTrue(any("不重复启动" in c.detail for c in checks))
 
     def test_diagnose_does_not_short_circuit_on_monitor(self):
@@ -237,7 +240,7 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_non_interactive_recovery_refused(self):
         with patch.object(diag.sys.stdin, "isatty", return_value=False):
-            self.assertEqual(diag.recover_headed_login(), diag.EXIT_BROWSER)
+            self.assertEqual(diag.recover_headed_login().exit_code, diag.EXIT_BROWSER)
 
 
 if __name__ == "__main__":

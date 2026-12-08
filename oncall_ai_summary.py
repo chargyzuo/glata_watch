@@ -25,7 +25,7 @@ import time
 import re
 
 from ai_task_guard import (task_key, task_lock, TaskBusy, StateError, read_json,
-                           merge_json, atomic_text, completed_report, record_completed)
+                           merge_json, atomic_text, completed_report, record_completed, chat_binding)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import read_oncall_chat as core
@@ -105,7 +105,7 @@ TIMEOUT_CONTINUE_PROMPT = (
 TIMEOUT_HINT_TTL = 3600
 
 
-def _timeout_continue_prompt(days, t0, alert_block):
+def _timeout_continue_prompt(days, t0, alert_block, chat_reader=''):
     """超时续写仍复用既有会话（不清历史），但必须把本轮窗口边界与告警引用边界带上，
     避免续写脱离本轮 provided alert block 与滚动窗口。"""
     now_dt = datetime.datetime.fromtimestamp(t0)
@@ -120,7 +120,8 @@ def _timeout_continue_prompt(days, t0, alert_block):
     else:
         alert_boundary = "本轮未提供任何可引用告警参考；不得编造或引用未核对的告警。"
     return (TIMEOUT_CONTINUE_PROMPT + "\n" + boundary + "\n" + alert_boundary
-            + "\n" + prompt_builder.user_communication_policy())
+            + "\n" + prompt_builder.user_communication_policy()
+            + ("\n" + chat_reader if chat_reader else ''))
 
 
 def render_chat(messages, limit, runner=None, ocr=True):
@@ -518,10 +519,16 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
     alert_block, alert_result = _fetch_alert_references(
         runner, chat_id, chat_text, ticket, days, now=t0)
 
+    # 监控给出的任务键与 Glata 映射相符才向会话公布实时入口。首轮仍使用已读取的快照。
+    ticket_no = (ticket or {}).get('ticket_no') or ''
+    chat_reader = (prompt_builder.ticket_chat_reader(
+        ticket_no, key, chat_binding(ticket_no, chat_id, since), sys.executable, core.BASE_DIR)
+        if (since and key == getattr(args, 'task_key', None) and skill_policy['ai_execution_allowed']
+            and get_setting('lark_cli_bin')) else '')
     prompt = prompt_builder.build_prompt(
         chat_text=chat_text, history_block=history_block, alert_block=alert_block,
         alert_reference_chat_id=ALERT_REFERENCE_CHAT_ID, history_days=days,
-        skill_policy=skill_policy, model=args.model, ticket=ticket)
+        skill_policy=skill_policy, model=args.model, ticket=ticket, chat_reader=chat_reader)
 
     if args.dry_run:
         print(prompt)
@@ -531,7 +538,7 @@ def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
     try:
         # 同一张工单复用同一个 doubao 会话；若上一次超时，只发续写指令，避免同一问题重复入会话。
         sid, timed_out = session_state(load_sessions().get(key))
-        active_prompt = (_timeout_continue_prompt(days, t0, alert_block)
+        active_prompt = (_timeout_continue_prompt(days, t0, alert_block, chat_reader)
                          if timed_out else prompt)
         # Native 参数必须位于业务参数前；当前 CLI 不接受 -p 后再传 -C。
         cmd = [DOUBAO_BIN, "-C", core.BASE_DIR]

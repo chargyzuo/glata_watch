@@ -89,7 +89,7 @@ class AuthTests(unittest.TestCase):
         project=Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);(root/'start.sh').write_text((project/'start.sh').read_text())
-            (root/'project_config.py').write_text('raise SystemExit(0)\n')
+            (root/'project_config.py').write_text('def get_notify_mode(): return "off"\ndef get_background_mode(): return True\n')
             (root/'deploy_check.py').write_text('print("[错误] 合成授权失效");raise SystemExit(4)\n')
             (root/'cdp_client.py').write_text('raise RuntimeError("不应启动")\n')
             # 统一预检入口在沙盒内委托既有 deploy_check；夹具不复制 startup_diag 的真实依赖。

@@ -26,6 +26,11 @@ def digest(key):
     return hashlib.sha256(str(key).encode()).hexdigest()
 
 
+def chat_binding(ticket_no, chat_id, since):
+    """绑定工单、群和本轮查询下界；不把真实群 ID 放进提示词。不是授权令牌。"""
+    return digest(json.dumps([ticket_no, chat_id, since], ensure_ascii=False))
+
+
 def atomic_text(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

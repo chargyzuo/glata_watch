@@ -20,11 +20,13 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import cdp_client
 import project_config
@@ -191,11 +193,20 @@ def check_lark_identity():
                          "用同一份 CLI 查询本人，核对 config.local.json 的 target_user_id / 姓名；不自动改 ID。",
                          allow_recover=False)
         msg_data = runner.call(["im", "+chat-messages-list", "--chat-id", core.CHAT_ID,
-                     "--page-size", "1", "--no-reactions", "--format", "json"])
+                     "--page-size", "50", "--no-reactions", "--format", "json"])
         messages = (msg_data.get("data") or {}).get("messages")
         if not isinstance(messages, list):
             raise RuntimeError("Glata 读取响应缺少 messages")
-        return Check("本人身份与 Glata 可读", "ok", "本人身份一致，Glata 会话消息可读（未输出个人值）")
+        result = Check("本人身份与 Glata 可读", "ok", "本人身份一致，Glata 会话消息可读（未输出个人值）")
+        # 复用同一次只读请求；只提取本人业务卡片中的数字编号，绝不直接导航消息里的 URL。
+        for msg in messages:
+            if not isinstance(msg, dict) or not msg.get('content') or msg.get('deleted') or not core.is_target_card(msg):
+                continue
+            no = core.parse_card(msg['content'], msg.get('mentions')).get('ticket_no') or ''
+            if re.fullmatch(r'[0-9]{1,20}', no):
+                result.ticket_probe = cdp_client.DETAIL_URL % no
+                break
+        return result
     except core.LarkAuthError as exc:
         return Check("本人身份", "fail", exc.reason, EXIT_LARK,
                      "在本机终端用固定独立 CLI 完成本人 OAuth；网页 Chrome 登录不能替代 CLI 授权。")
@@ -382,50 +393,156 @@ def _classify_body(body):
 
 
 def _inspect_pages():
-    """遍历全部标签页正文，不按 URL 过滤 accounts 登录页。
-
-    返回 (state, title, body)；state ∈ reception / detail / login / unknown / empty / none。
-    """
+    """只读模式：先检查确属 Glata 的登录/授权页，不能被旧接待页遮住。"""
     pages = cdp_client._pages()
-    state, title, body = "none", "", ""
-    for page in pages:
-        t, b = _page_dom(page)
-        if not b:
-            state = "empty"
+    relevant = [p for p in pages if cdp_client.glata_auth_redirect(p.get('url', ''))]
+    relevant += [p for p in pages if cdp_client._origin(p.get('url'))[0] == cdp_client.GLATA_HOST]
+    best = ('none', '', '')
+    for page in relevant:
+        url = page.get('url', '')
+        title, body = _page_dom(page)
+        auth = cdp_client.auth_screen(url, title, body)
+        if auth:
+            return auth, '', ''
+        if cdp_client._origin(url)[0] != cdp_client.GLATA_HOST:
+            if body:
+                return 'unknown', '', ''
             continue
-        cls = _classify_body(b)
-        if cls == "login":
-            return "login", t, b
-        if cls == "reception":
-            return "reception", t, b
-        if cls == "detail":
-            return "detail", t, b
-        state, title, body = "unknown", t, b
-    return state, title, body
+        state = _classify_body(body) if body else 'empty'
+        if state == 'login':
+            return state, '', ''
+        if best[0] not in ('detail', 'reception'):
+            best = (state, '', '')
+    return best
 
 
-def _wait_session(deadline, consecutive=2):
-    """有界轮询稳态 DOM。
+_RECEPTION_URL = 'https://glata.bytedance.com/ens/engineer/reception'
+_DETAIL_PATH = re.compile(r'/ens/engineer/serviceTicket/detail/([0-9]{1,20})/?$')
 
-    reception 需至少 ``consecutive`` 次连续一致才判定就绪；login/unknown/empty/none
-    不首读即判稳态，只在有界窗口内继续等账户授权中间态，超时返回最后一次状态。
-    返回 reception / login / unknown / empty / none。
-    """
-    streak = 0
-    last = "none"
+
+def _probe_url(ticket_url):
+    """只使用本应用的规范业务入口；不保留 state/token，也不重放短期授权链接。"""
+    host, path = cdp_client._origin(ticket_url)
+    detail = _DETAIL_PATH.fullmatch(path)
+    if host == cdp_client.GLATA_HOST and detail:
+        return cdp_client.DETAIL_URL % detail[1]
+    return _RECEPTION_URL
+
+
+def _consent_ticket(url):
+    """只读提取官方回调中的数字工单号；后续新开固定详情入口，不使用原授权参数。"""
+    if not cdp_client.glata_auth_redirect(url):
+        return None
+    query = parse_qs(urlsplit(url).query)
+    try:
+        target = _probe_url(json.loads(query.get('state', ['{}'])[0]).get('ru'))
+        if target != _RECEPTION_URL:
+            return target
+    except (ValueError, AttributeError, TypeError):
+        pass
+    for callback in query.get('redirect_uri', []):
+        # 只可能逐层缩短，且 glata_auth_redirect 验证了这条官方回调链。
+        target = _consent_ticket(callback)
+        if target:
+            return target
+    return None
+
+
+def _probe_state(page, target, timeout=3):
+    """从刚创建的同一 target 原子读取 URL 与 DOM，绝不改用其他标签页。"""
+    conn = cdp_client._Conn(page['webSocketDebuggerUrl'], timeout=timeout)
+    try:
+        snap = conn.ev('''(() => ({url:location.href,title:document.title,
+            body:document.body?.innerText || '',
+            fields:[...document.querySelectorAll('.ticket-basic-info-content > *')]
+                .filter(r=>r.children.length===2).map(r=>[r.children[0].innerText.trim(),r.children[1].innerText.trim()])
+        }))()''')
+    finally:
+        conn.close()
+    if not isinstance(snap, dict):
+        return 'unknown'
+    url, body = snap.get('url') or '', snap.get('body') or ''
+    auth = cdp_client.auth_screen(url, snap.get('title'), body)
+    if auth:  # 这是从固定 Glata 入口新开的同一标签，不依赖可变 redirect_uri 形式。
+        return auth
+    host, path = cdp_client._origin(url)
+    if host != cdp_client.GLATA_HOST or not body.strip():
+        return 'unknown'
+    _, expected = cdp_client._origin(target)
+    detail = _DETAIL_PATH.fullmatch(expected)
+    if detail:
+        if path.rstrip('/') != expected.rstrip('/'):
+            return 'unknown'
+        fields = {k.strip().casefold():v.strip() for k,v in snap.get('fields', []) if v.strip()}
+        ident = next((fields[k] for k in ('工单编号','ticket id','ticket number','ticket no.','ticket no','ticket #') if k in fields), '')
+        form = fields.get('表单类型') or fields.get('form type')
+        # 不以导航菜单或正文偶然提及单号认定详情就绪；没有值班号也可以验证网页授权。
+        return 'detail' if ident.upper() == 'IT-' + detail[1] and form else 'unknown'
+    if path.rstrip('/') in ('/ens/engineer/reception', '/ens/reception'):
+        if any(m in body for m in RECEPTION_MARKERS) or ('服务台' in body and '全部工单' in body):
+            return 'reception'
+    return 'unknown'
+
+
+def _await_probe(page, target, seconds, human=False):
+    deadline = time.monotonic() + seconds
+    last, streak = 'unknown', 0
     while time.monotonic() < deadline:
         try:
-            state, _, _ = _inspect_pages()
+            state = _probe_state(page, target, timeout=min(3, max(.05, deadline - time.monotonic())))
         except Exception:
-            state = "none"
-        if state == last:
-            streak += 1
-        else:
-            last, streak = state, 1
-        if state == "reception" and streak >= consecutive:
-            return "reception"
-        time.sleep(1)
-    return last
+            state = 'unknown'  # 导航/页面切换可能暂时断开；只重读这个 target。
+        streak = streak + 1 if last == state else 1
+        last = state
+        if streak >= 2 and (state in ('detail', 'reception') or (not human and state in ('login', 'consent'))):
+            return state
+        time.sleep(min(.4, max(0, deadline - time.monotonic())))
+    return 'timeout'
+
+
+def _fresh_probe(target, *, background=False, minimize=False):
+    page = cdp_client.new_probe_tab(target, background=background)
+    keep = False
+    minimized = None
+    try:
+        state = _await_probe(page, target, DOM_WAIT)
+        if state in ('detail', 'reception'):
+            if minimize:
+                try:
+                    minimized = cdp_client.set_probe_window_state(page, 'minimized')
+                except Exception:
+                    minimized = False  # 窗口管理失败不等于授权丢失；继续保留同一进程。
+            # 无其他业务标签时留下已验证的页供监控复用；失败页始终清理。
+            keep = not any(p.get('id') != page['id'] and cdp_client._origin(p.get('url'))[0] == cdp_client.GLATA_HOST
+                           for p in cdp_client._pages())
+        return state, minimized
+    finally:
+        if not keep:
+            cdp_client.close_probe_tab(page)
+
+
+def _report_preserved_window(check, minimized):
+    if minimized is True:
+        check.detail += '；保留当前 Chrome 会话，专用窗口已最小化，不是 headless。'
+    elif minimized is False:
+        check.status = 'warn'
+        check.detail += '；会话有效，但 Chrome 未确认窗口已最小化。'
+        check.next_step = '可以手动最小化监控窗口，不要退出 Chrome 或关闭监控窗口。'
+    else:
+        check.detail += '；按配置保留专用 Chrome 窗口。'
+
+
+def _web_result(state, target=None):
+    if state in ('login', 'consent'):
+        detail = 'Glata 正等待本人点击飞书 Authorize（授权），不是 CLI OAuth 失效' if state == 'consent' else 'Glata 网页为飞书扫码登录态（DOM 确认）'
+        return Check('Glata 网页授权', 'fail', detail, EXIT_BROWSER,
+                     '在本机交互终端运行 bash start.sh；在专用窗口核对应用与账号后自行确认。')
+    if state in ('reception', 'detail'):
+        verified = ('本次工单详情已重新打开，编号和表单字段已核对' if state == 'detail' else
+                    '无近期本人卡片：已验证新打开的接待页，尚未验证某张工单') if target else '现有业务页可见；只读诊断没有发起新的工单导航'
+        return Check('Glata 会话 DOM', 'ok', verified)
+    return Check('Glata 会话 DOM', 'unknown', '未能核实目标页面；不当作已授权，也不当作需要重新授权', EXIT_BROWSER,
+                 '核对专用浏览器、连通性及单据访问权限；未启动新的监控。', allow_recover=False)
 
 
 def _dedicated_matched():
@@ -442,19 +559,19 @@ def _navigation_safe(allow_open):
     if not allow_open:
         return False
     proc = existing_process()
-    return not proc["ai_jobs"]
+    return not proc["monitor"] and not proc["ai_jobs"]
 
 
-def check_browser_session(allow_open=False, diagnose=False):
+def check_browser_session(allow_open=False, diagnose=False, target=None):
     if not cdp_client.is_alive():
-        if allow_open:
-            # 预检安全路径：同专用 profile 拉起后台浏览器；diagnose 只读不拉起、不导航。
+        if not diagnose and allow_open and _navigation_safe(allow_open):
+            # 只读诊断不拉起/导航；活动业务存在时也不改浏览器状态。
             if not cdp_client.ensure_chrome(mode="headless"):
                 return Check("专用浏览器", "fail", "CDP %s 无响应且同 profile 拉起失败" % cdp_client.CDP_PORT,
-                             EXIT_BROWSER, "检查 Chrome 路径与专用 profile；保留 profile 数据后重试。")
+                             EXIT_BROWSER, "检查 Chrome 路径与专用 profile；保留 profile 数据后重试。", allow_recover=False)
         else:
             return Check("专用浏览器", "fail", "CDP %s 无响应（浏览器未运行）" % cdp_client.CDP_PORT,
-                         EXIT_BROWSER, "预检可同 profile 拉起后台窗口；diagnose 只读不启动浏览器。")
+                         EXIT_BROWSER, "预检可同 profile 拉起后台窗口；diagnose 只读不启动浏览器。", allow_recover=False)
 
     # 归属校验：端口必须绑定本专用 profile，避免把别的 Chrome 实例当专用浏览器。
     if not _dedicated_matched():
@@ -464,60 +581,31 @@ def check_browser_session(allow_open=False, diagnose=False):
                      % (cdp_client.CDP_PORT, cdp_client.PROFILE_DIR))
 
     try:
-        state, title, body = _inspect_pages()
+        if diagnose or not allow_open:
+            return _web_result(_inspect_pages()[0])
+        if not _navigation_safe(allow_open):
+            return Check('Glata 网页授权', 'fail', '已有任务占用浏览器；未导航', EXIT_CONFLICT, allow_recover=False)
+        # 新安装或最近一页没有本人卡片：仍不能用接待页掩盖已经存在的待授权页。
+        target = _probe_url(target or HOME_URL)
+        if target == _RECEPTION_URL:
+            pages = cdp_client._pages()
+            auth_target = next((t for page in pages if (t := _consent_ticket(page.get('url')))), None)
+            target = auth_target or target
+            if target == _RECEPTION_URL:
+                observed = _inspect_pages()[0]
+                if observed in ('login', 'consent'):
+                    return _web_result(observed, target)
+        headed = cdp_client.running_browser_mode() == 'headed'
+        state, minimized = _fresh_probe(target, background=headed,
+                                        minimize=headed and _STARTUP['browser_mode']['value'] == 'headless')
+        result = _web_result(state, target)
+        if result.exit_code == EXIT_OK and headed:
+            _report_preserved_window(result, minimized)
+        result.web_target = target
+        return result
     except Exception as exc:
-        return Check("CDP 页面枚举", "fail", "读取 CDP targets 失败：%s" % exc, EXIT_BROWSER,
-                     "重试诊断；持续失败则检查专用 Chrome 是否损坏后重启同 profile 实例。")
-
-    if state in ("reception", "detail"):
-        mode = cdp_client.running_browser_mode()
-        label = "接待页" if state == "reception" else "工单详情页"
-        return Check("Glata 会话 DOM", "ok",
-                     "%s已渲染（标题 %s，模式 %s）；会话可读，未按 URL 定性" % (label, title, mode))
-
-    if state == "login":
-        return Check("Glata 会话 DOM", "fail", "页面为飞书扫码登录态（DOM 正文判定，非 URL 推断）",
-                     EXIT_BROWSER, "同专用 profile 起 headed 窗口本人扫码/SSO；回跳接待页后再回后台 headless 复检。")
-
-    # 已加载但字段未识别 / 空白 / 无标签页：diagnose 只读不导航；存在活跃 AI 也不开新页。
-    safe = _navigation_safe(allow_open)
-    if diagnose:
-        if state == "unknown":
-            return Check("Glata 会话 DOM", "unknown",
-                         "页面已加载但正文既非扫码、接待也非详情字段：%s" % body[:120],
-                         EXIT_BROWSER, "打开工单详情页确认真实字段；字段未就绪按加载/解析失败重试，不当作无会话。")
-        label = "空白标签页" if state == "empty" else "无 Glata 标签页"
-        return Check("Glata 会话 DOM", "unknown",
-                     "只读诊断未导航；当前%s，不能判定会话就绪" % label,
-                     EXIT_BROWSER, "预检（非 diagnose、无活跃 AI）会同专用 profile 打开 Glata 首页做有界 DOM 探查。")
-
-    if not safe:
-        if state == "unknown":
-            return Check("Glata 会话 DOM", "unknown",
-                         "存在活跃 AI，未新开导航；页面字段未识别：%s" % body[:120],
-                         EXIT_BROWSER, "待活跃 AI 结束后，预检可同专用 profile 打开首页探查。")
-        label = "空白标签页" if state == "empty" else "无 Glata 标签页"
-        return Check("Glata 会话 DOM", "fail",
-                     "存在活跃 AI，禁止新开导航；当前%s，未打开首页" % label,
-                     EXIT_BROWSER, "待活跃 AI 结束后，预检可同专用 profile 打开首页探查。")
-
-    # 预检安全路径：同 profile 打开首页，有界等待连续稳态 DOM；无 tab/空白/未识别页不等于就绪。
-    if not cdp_client._open_page(HOME_URL):
-        return Check("Glata 会话 DOM", "fail", "打开 Glata 首页失败", EXIT_BROWSER,
-                     "保留 profile 数据，检查 CDP 与网络后重试；不复制其他 profile 凭证。")
-    state = _wait_session(time.monotonic() + DOM_WAIT)
-    if state in ("reception", "detail"):
-        return Check("Glata 会话 DOM", "ok", "首页已打开并连续渲染已登录页面；会话可读")
-    if state == "login":
-        return Check("Glata 会话 DOM", "fail", "首页打开后仍为扫码登录态", EXIT_BROWSER,
-                     "同专用 profile 起 headed 窗口本人扫码/SSO；回跳接待页后再回后台 headless 复检。")
-    if state == "unknown":
-        return Check("Glata 会话 DOM", "unknown",
-                     "首页有界等待后正文仍未识别为已登录字段：%s" % body[:120],
-                     EXIT_BROWSER, "打开工单详情页确认真实字段；字段未就绪按加载/解析失败重试。")
-    return Check("Glata 会话 DOM", "fail",
-                 "有界等待 %ds 内未连续渲染已登录页面（state=%s）" % (DOM_WAIT, state), EXIT_BROWSER,
-                 "字段未就绪按加载/解析失败重试；不要把无标签页或空白页当成已登录。")
+        return Check('Glata 会话 DOM', 'fail', '探测标签不可读取（%s）' % type(exc).__name__, EXIT_BROWSER,
+                     '检查专用 Chrome 和连通性；未启动新的监控。', allow_recover=False)
 
 
 # ---------- 6. 可选提醒前置 ----------
@@ -552,28 +640,14 @@ def existing_process():
         if len(fields) != 2 or not fields[0].isdigit():
             continue
         cmd = fields[1]
-        if "watch_and_run.py" in cmd:
-            monitor.append({"pid": int(fields[0]), "cmd": cmd})
-        elif "oncall_ai_summary.py" in cmd:
-            ai_jobs.append({"pid": int(fields[0]), "cmd": cmd})
+        # 只识别实际 Python/脚本进程，不能把 echo、shell -c 或测试参数里的文件名当活动任务。
+        script = re.match(r'^(?:(?:\S*/)?[Pp]ython(?:w|[\d.]*)?\s+)?(?:\S*/)?(watch_and_run|oncall_ai_summary)\.py(?:\s|$)', cmd)
+        if script:
+            (monitor if script[1] == 'watch_and_run' else ai_jobs).append({'pid': int(fields[0]), 'cmd': cmd})
         elif ("--type=" not in cmd
               and ("chrome" in cmd.lower() or "--remote-debugging-port" in cmd)):
             browser_lines.append({"pid": int(fields[0]), "cmd": cmd})
     return {"monitor": monitor, "ai_jobs": ai_jobs, "browser_lines": browser_lines}
-
-
-def _watch_pid_valid():
-    pid_file = os.path.join(ROOT, ".watch.pid")
-    try:
-        with open(pid_file) as f:
-            pid = f.read().strip()
-        if not pid.isdigit():
-            return None
-        cmd = subprocess.run(["ps", "-p", pid, "-o", "command="],
-                             capture_output=True, text=True).stdout
-        return int(pid) if "watch_and_run.py" in cmd else None
-    except OSError:
-        return None
 
 
 # ---------- 汇总编排 ----------
@@ -611,11 +685,9 @@ def run_preflight(notify_mode="off", interactive=False, diagnose=False, recover=
 
     proc = existing_process()
     if proc["monitor"] and not diagnose:
-        pid = _watch_pid_valid()
-        checks.append(Check("已有监控", "ok",
-                            "检测到 watch_and_run 已运行（pid %s）；不重复启动，不停浏览器/AI"
-                            % (pid or proc["monitor"][0]["pid"])))
-        return EXIT_OK, checks
+        # 正常复用在 start.sh 的只读分支完成。预检途中另有 monitor 时停止启动，避免竞态双开。
+        checks.append(Check('已有监控', 'fail', '启动期间检测到已有监控，不重复启动。', EXIT_CONFLICT))
+        return EXIT_CONFLICT, checks
 
     # 活跃 AI 只保留记录，不中断；模式/归属冲突在此拒绝自动切换。
     conflict = _conflict_check(proc)
@@ -625,19 +697,21 @@ def run_preflight(notify_mode="off", interactive=False, diagnose=False, recover=
             return conflict.exit_code, checks
 
     # 活跃 AI 存在时禁止新开导航（保留旧标签只读判定）；monitor 已在上面短路。
-    allow_open = not diagnose and not proc["ai_jobs"]
-    browser = check_browser_session(allow_open=allow_open, diagnose=diagnose)
+    allow_open = not diagnose and not proc["ai_jobs"] and not proc["monitor"]
+    target = _probe_url(getattr(lark, 'ticket_probe', None) or HOME_URL)
+    if not diagnose and not allow_open:
+        return EXIT_CONFLICT, checks + [Check('Glata 网页授权', 'fail', '活跃任务在场，不能执行启动探测。', EXIT_CONFLICT)]
+    browser = check_browser_session(allow_open=allow_open, diagnose=diagnose, target=target)
     checks.append(browser)
     if browser.exit_code != EXIT_OK:
-        if diagnose or not interactive or not recover:
+        if (diagnose or not interactive or not recover or browser.exit_code != EXIT_BROWSER
+                or not browser.allow_recover):
             return browser.exit_code, checks
-        rc = recover_headed_login()
-        if rc != EXIT_OK:
-            checks.append(Check("headed 恢复", "fail",
-                                "登录未在 %ds 有界等待内完成，未启动 monitor" % LOGIN_WAIT,
-                                rc, "完成扫码/SSO 后重跑 bash start.sh；不复制其他 profile 凭证。"))
-            return rc, checks
-        # 回切 headless 后的真实开页 DOM 复检已在 recover_headed_login 内完成；这里继续提醒门禁。
+        print('[启动检查] ' + browser.detail, flush=True)
+        restored = recover_headed_login(target=getattr(browser, 'web_target', target))
+        checks[-1] = restored
+        if restored.exit_code != EXIT_OK:
+            return restored.exit_code, checks
 
     notify = check_notify(notify_mode)
     checks.append(notify)
@@ -664,64 +738,80 @@ def _conflict_check(proc):
     return None
 
 
-def recover_headed_login(wait=LOGIN_WAIT):
-    """仅交互 TTY 调用：同专用 profile 起 headed，有界等待实际回跳接待页，再回 headless 复检。
-
-    - 已有 monitor 或活跃 AI 时拒绝切换浏览器模式，返回冲突码，不杀任何业务进程。
-    - 归属核验通过后才停止专用 headless 实例；归属未知不动。
-    - 回切 headless 后必须真实打开首页并调用 check_browser_session 复检，无 tab 不算通过。
-    超时不杀业务 state；返回退出码。
-    """
-    if not sys.stdin.isatty():
-        return EXIT_BROWSER
-
+def _can_switch_browser():
     proc = existing_process()
-    if proc["monitor"] or proc["ai_jobs"]:
-        return EXIT_CONFLICT
-
-    # 归属核验：当前在线浏览器必须属于专用 profile，否则不停止、不切换。
-    if cdp_client.is_alive() and not _dedicated_matched():
-        return EXIT_CONFLICT
-
-    if cdp_client.is_alive():
-        if not cdp_client.stop_browser():
-            return EXIT_CONFLICT
-
-    os.environ["GLATA_BROWSER_MODE"] = "headed"
-    if not cdp_client.ensure_chrome(mode="headed"):
-        return EXIT_BROWSER
-    cdp_client._open_page(HOME_URL)
-    print("[恢复] 已在专用 profile 打开 headed 窗口；请在窗口内本人扫码/SSO，本进程有界等待回跳接待页。",
-          flush=True)
-
-    deadline = time.monotonic() + wait
-    rendered = False
-    while time.monotonic() < deadline:
-        time.sleep(min(5, max(0, deadline - time.monotonic())))
-        if _session_rendered():
-            rendered = True
-            break
-
-    if not rendered:
-        return EXIT_RECOVERY_TIMEOUT
-
-    # 回 headless：停专用 headed 实例，同 profile 重启后台浏览器，真实开页复检。
-    cdp_client.stop_browser()
-    os.environ["GLATA_BROWSER_MODE"] = "headless"
-    if not cdp_client.ensure_chrome(mode="headless"):
-        return EXIT_BROWSER
-    cdp_client._open_page(HOME_URL)
-    recheck = check_browser_session(allow_open=True)
-    return EXIT_OK if recheck.exit_code == EXIT_OK else EXIT_BROWSER
+    return (not proc['monitor'] and not proc['ai_jobs']
+            and (not cdp_client.is_alive() or _dedicated_matched()))
 
 
-def _session_rendered():
-    """seam：当前专用 profile 是否已渲染已登录页面（忽略 URL，按正文 DOM 判定）。"""
+def recover_headed_login(wait=LOGIN_WAIT, target=None):
+    """本人确认后保留同一专用 Chrome 进程，再独立打开原业务入口复检。"""
+    target = _probe_url(target or HOME_URL)
+
+    def failed(detail, code=EXIT_BROWSER, next_step='核对专用 Chrome；完成本人确认后重新运行 bash start.sh。'):
+        return Check('网页授权恢复', 'fail', detail + '；未启动监控。', code, next_step, allow_recover=False)
+
+    if not sys.stdin.isatty():
+        return failed('需要本机交互终端')
+
+    monitor_page = None
+    keep_monitor_page = False
     try:
-        state, _, _ = _inspect_pages()
-        return state in ("reception", "detail")
-    except Exception:
-        return False
+        if not _can_switch_browser():
+            return failed('已有任务或浏览器归属冲突，未切换窗口', EXIT_CONFLICT)
+        if cdp_client.is_alive() and cdp_client.running_browser_mode() != 'headed':
+            if not cdp_client.stop_browser():
+                return failed('专用后台浏览器未正常退出', EXIT_CONFLICT)
+        if (not cdp_client.ensure_chrome(mode='headed') or not _dedicated_matched()
+                or cdp_client.running_browser_mode() != 'headed'):
+            return failed('未能打开或核实专用窗口')
+        monitor_page = cdp_client.new_probe_tab('about:blank', background=True)
+        monitor_window = cdp_client._probe_window(monitor_page)
+        page = cdp_client.new_probe_tab(target, new_window=True)
+        auth_window = cdp_client._probe_window(page)
+        print('[恢复] 请在新开的专用授权窗口核对账号和 Glata 应用，点击 Authorize（授权）或按提示扫码。'
+              '复检通过后只关闭授权窗口，不退出 Chrome。', flush=True)
+        if _await_probe(page, target, wait, human=True) not in ('detail', 'reception'):
+            return failed('等待本人登录或授权超时，已保留专用窗口', EXIT_RECOVERY_TIMEOUT)
+        if (not _can_switch_browser() or not cdp_client.is_alive()
+                or cdp_client.running_browser_mode() != 'headed'):
+            return failed('复检前浏览器或活动任务状态已变化，保留当前窗口', EXIT_CONFLICT)
+        # 监控页在打开授权窗口前已定位，不让新标签被分配到刚激活的授权窗口。
+        cdp_client.navigate_probe_tab(monitor_page, target)
+        result = _web_result(_await_probe(monitor_page, target, DOM_WAIT), target)
+        if result.exit_code:
+            return failed('原页面已回跳，但同一 Chrome 的监控页仍未通过：' + result.detail,
+                          next_step='保留授权窗口，不要重做 CLI OAuth；核对 Glata 页面是否持续要求授权。')
+        result.name = 'Glata 网页授权'
+        result.detail = '同一 Chrome 会话中的监控页已通过复检'
+        keep_monitor_page = True
+        try:
+            closed = cdp_client.close_authorization_window(page, monitor_page, auth_window, monitor_window)
+        except Exception:
+            closed = False  # 不确定时不再执行关闭，也不重启已验证的 Chrome。
+        if closed:
+            result.detail += '；临时授权窗口已关闭'
+        else:
+            result.status = 'warn'
+            result.detail += '；未确认临时授权窗口已关闭，未操作其他标签'
+        minimized = None
+        if (auth_window is not None and monitor_window is not None and auth_window != monitor_window
+                and _STARTUP['browser_mode']['value'] == 'headless'):
+            try:
+                if cdp_client._probe_window(monitor_page) == monitor_window:
+                    minimized = cdp_client.set_probe_window_state(monitor_page, 'minimized')
+            except Exception:
+                minimized = False
+        _report_preserved_window(result, minimized)
+        return result
+    except Exception as exc:
+        return failed('无法核实专用窗口（%s），未主动关闭授权窗口' % type(exc).__name__)
+    finally:
+        if monitor_page is not None and not keep_monitor_page:
+            try:
+                cdp_client.close_probe_tab(monitor_page)
+            except (OSError, ValueError):
+                pass  # 不重放关闭请求；保留授权窗口给本人查看。
 
 
 def _print_report(checks, code):
@@ -742,10 +832,17 @@ def main(argv=None):
     ap.add_argument("--diagnose", action="store_true", help="只读完整诊断；已有 monitor 也不短路、不启动 monitor")
     ap.add_argument("--auth-on-failure", action="store_true", help="预检身份失败时委托既有本人授权流程")
     ap.add_argument("--recover-on-login", action="store_true",
-                    help="浏览器会话失效时，仅交互 TTY 下同 profile 起 headed 有界等待回跳，成功后回 headless 复检")
+                    help="交互终端打开专用授权窗口，确认后保留同一浏览器会话复检")
     ap.add_argument("--notify-mode", choices=("off", "human", "all"), default=None)
     ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    ap.add_argument('--check-running-web', action='store_true', help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.check_running_web:
+        check = check_browser_session(diagnose=True)
+        _print_report([check], check.exit_code)
+        if check.exit_code:
+            print('已有实例未被停止。请待正在分析的任务结束后正常停止监控，再在交互终端运行 bash start.sh 完成网页授权。')
+        return check.exit_code
 
     cli_notify = "--notify-mode" in (argv or sys.argv)
     cli_model = "--model" in (argv or sys.argv)

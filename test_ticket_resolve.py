@@ -359,6 +359,12 @@ class ReadTicketClassificationTests(unittest.TestCase):
         with self.assertRaises(cdp.GlataLoginRequired):
             self._read([LOGIN_BODY] * 5)
 
+    def test_feishu_consent_is_auth_failure_not_fields_not_ready(self):
+        url = 'https://accounts.feishu.cn/open-apis/authen/v1/index'
+        body = 'Requests permissions from the following account\nPreviously granted permissions\nAuthorize'
+        with self.assertRaisesRegex(cdp.GlataLoginRequired, 'Authorize'):
+            self._read([body, url, 'Feishu Authorization'] * 3)
+
     def test_closed_page_without_chat_id_is_fields_not_ready(self):
         # 关闭但无会话号、无明确标记：不能判无会话，按字段未就绪重试
         with self.assertRaises(cdp.GlataFieldsNotReady):

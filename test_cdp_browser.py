@@ -41,6 +41,18 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(cdp.main(['--ensure-browser']),0)
             popen.assert_not_called();page.assert_not_called()
 
+    def test_require_existing_browser_never_restarts_on_offline(self):
+        with patch.object(cdp, 'is_alive', return_value=False), patch.object(cdp, 'ensure_chrome') as ensure:
+            self.assertEqual(cdp.main(['--require-browser']), 4)
+        ensure.assert_not_called()
+
+    def test_require_existing_browser_accepts_headed_without_restarting(self):
+        with patch.object(cdp, 'is_alive', return_value=True), \
+             patch.object(cdp, 'running_browser_mode', return_value='headed'), \
+             patch.object(cdp, 'ensure_chrome') as ensure:
+            self.assertEqual(cdp.main(['--require-browser']), 0)
+        ensure.assert_not_called()
+
     def test_running_headless_not_restarted_for_login(self):
         with patch.object(cdp,'is_alive',return_value=True),patch.object(cdp,'running_browser_mode',return_value='headless'),patch.object(cdp.subprocess,'Popen') as popen:
             with self.assertRaises(RuntimeError):cdp.ensure_chrome(mode='headed')
@@ -79,11 +91,32 @@ class BrowserTests(unittest.TestCase):
             self.assertTrue(cdp.stop_browser())
             kill.assert_called_once_with(101,signal.SIGTERM)
 
+    def test_pick_ignores_glata_in_auth_query_and_fake_host(self):
+        none = {'url':'https://glata.bytedance.com.evil.invalid/path'}
+        consent = {'url':'https://accounts.feishu.cn/open-apis/authen/v1/index?next=https://glata.bytedance.com'}
+        work = {'url':cdp.DETAIL_URL % '123456'}
+        with patch.object(cdp, '_pages', return_value=[consent, none, work]):
+            self.assertEqual(cdp._pick_page(), work)
+        with patch.object(cdp, '_pages', return_value=[consent, none]):
+            self.assertIsNone(cdp._pick_page())
+        self.assertIsNone(cdp.auth_screen(work, 'Glata', 'Authorize'))
+        self.assertIsNone(cdp.auth_screen(none['url'], 'Feishu Authorization', 'Authorize'))
+
+    def test_authorization_cleanup_does_not_close_shared_or_moved_tab(self):
+        auth, monitor = {'id': 'auth'}, {'id': 'monitor'}
+        with patch.object(cdp, 'close_probe_tab') as close, \
+             patch.object(cdp, '_pages', return_value=[auth, monitor]), \
+             patch.object(cdp, '_probe_window', side_effect=[10, 30]):
+            self.assertFalse(cdp.close_authorization_window(auth, monitor, 10, 10))
+            self.assertFalse(cdp.close_authorization_window(auth, monitor, None, 10))
+            self.assertFalse(cdp.close_authorization_window(auth, monitor, 20, 10))
+        close.assert_not_called()
+
     def test_original_parser_and_relogin_message(self):
         fields=cdp.parse_fields('值班号会话编号\noc_'+'a'*32+'\n转人工时间\n2026-11-18 10:00:00\n表单类型\nRequest')
         self.assertEqual(fields['transfer_time'],'2026-11-18 10:00:00')
         self.assertEqual(fields['form_type'],'Request')
-        self.assertIn('GLATA_BROWSER_MODE=headed',cdp.login_help())
+        self.assertIn('bash start.sh',cdp.login_help())
         self.assertIn('飞书 CLI',cdp.login_help())
 
     def test_start_shell_checks_browser_once_and_never_opens_page_itself(self):
@@ -103,7 +136,7 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             pid=int((self.root/'.watch.pid').read_text());os.kill(pid,15);(self.root/'.watch.pid').unlink()
         trace=(self.root/'trace').read_text()
-        self.assertEqual(trace.count('cdp_client.py|--ensure-browser'),4)
+        self.assertEqual(trace.count('cdp_client.py|--require-browser'),4)
         env['TEST_BROWSER_RC']='4'
         result=subprocess.run(['/bin/bash','start.sh'],cwd=self.root,env=env,text=True,capture_output=True,timeout=5)
         self.assertEqual(result.returncode,4);self.assertFalse((self.root/'.watch.pid').exists())

@@ -32,6 +32,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 from unittest.mock import Mock, patch
 
 import deploy_check
@@ -45,10 +46,18 @@ import startup_diag as diag
 # ---------------------------------------------------------------------------
 
 STUB_PY = """#!/bin/bash
+if [ "$1" = "-c" ]; then
+  case "$2" in
+    *get_notify_mode*) printf '%s\\n' off ;;
+    *get_background_mode*) printf '%s\\n' 0 ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
 script=$(basename "$1")
 echo "|$script|${@:2}|${STUB_RC:-0}" >> "$STUB_LOG"
 case "$script" in
-  project_config.py) exit "${STUB_CONFIG_RC:-0}";;
+  project_config.py) [ "${GLATA_BROWSER_MODE:-}" = evil ] && exit 2; exit "${STUB_CONFIG_RC:-0}";;
   ticket_notify.py) exit "${STUB_NOTIFY_RC:-0}";;
   startup_diag.py) exit "${STUB_DIAG_RC:-0}";;
   cdp_client.py) exit "${STUB_BROWSER_RC:-0}";;
@@ -206,7 +215,7 @@ class ShellEntryTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("ticket_notify.py", scripts(lines))
         watch = [l for l in lines if "watch_and_run.py" in l][0]
-        self.assertIn("--notify-mode off", watch)
+        self.assertNotIn("--notify-mode", watch)  # default comes from config, not a CLI override
 
     # -- 门禁顺序与失败退出码 ----------------------------------------------
 
@@ -223,7 +232,7 @@ class ShellEntryTests(unittest.TestCase):
             self.assertEqual(rc, expected, "diag rc=%d 被改写" % diag_rc)
             self.assertNotIn("watch_and_run.py", scripts(lines))
 
-    def test_browser_ensure_failure_exit4(self):
+    def test_browser_offline_after_preflight_exits_4(self):
         rc, lines, _ = self.sb.run_start(STUB_BROWSER_RC="4")
         self.assertEqual(rc, 4)
         self.assertEqual(scripts(lines),
@@ -345,6 +354,7 @@ class DiagDoubaoTests(unittest.TestCase):
         self.doubao.chmod(0o755)
         self.patches = [
             patch.object(diag, "ONCALL_DIR", self.tmp.name),
+            patch.object(diag.project_config, 'get_ai_model', return_value=diag.DEFAULT_MODEL),
             patch.object(diag, "_doubao_bin", return_value=str(self.doubao)),
         ]
         for p in self.patches:
@@ -419,153 +429,64 @@ class FakeConn:
 
 
 class DiagBrowserTests(unittest.TestCase):
-    def _pages(self, url="https://glata.bytedance.com/ens/engineer/reception", body=""):
-        return [{"url": url, "webSocketDebuggerUrl": "ws://x"}] if url else []
-
-    def _run(self, alive=True, matched=True, body="", url=None, diagnose=False):
-        with patch.object(diag.cdp_client, "is_alive", return_value=alive), \
-             patch.object(diag, "_ps_browser_lines",
-                          return_value=["1234 /x/Chrome --remote-debugging-port=9222 --user-data-dir=/p"]), \
-             patch.object(diag.cdp_client, "_matches_browser_command", return_value=matched), \
-             patch.object(diag.cdp_client, "_pages", return_value=self._pages(url or "https://glata.bytedance.com/ens/engineer/reception", body)), \
-             patch.object(diag.cdp_client, "_Conn", lambda u: FakeConn(body)), \
-             patch.object(diag.cdp_client, "running_browser_mode", return_value="headless"):
-            return diag.check_browser_session(allow_open=not diagnose, diagnose=diagnose)
-
-    def test_cdp_down_returns_code4(self):
-        self.assertEqual(self._run(alive=False).exit_code, diag.EXIT_BROWSER)
-
-    def test_profile_ownership_unknown_returns_code6(self):
-        check = self._run(matched=False)
-        self.assertEqual(check.exit_code, diag.EXIT_CONFLICT)
-
-    def test_no_glata_tab_preflight_is_non_zero_fail(self):
-        # 契约锁定：预检路径没有 Glata 标签页（含 about:blank/空 tab）不得判 ok/warn 放行。
-        check = self._run(url="about:blank")
-        self.assertNotEqual(check.exit_code, diag.EXIT_OK)
-        self.assertEqual(check.status, "fail")
-
-    def test_no_glata_tab_diagnose_is_non_zero_unknown_no_navigate(self):
-        # diagnose 只读：无 tab 判 unknown 非零，且不导航开页。
-        with patch.object(diag.cdp_client, "_open_page") as open_page:
-            check = self._run(url="about:blank", diagnose=True)
-        self.assertNotEqual(check.exit_code, diag.EXIT_OK)
-        self.assertEqual(check.status, "unknown")
-        open_page.assert_not_called()
-
-    def test_accounts_login_tab_is_non_zero_not_ok(self):
-        # 账号选择/扫码中间态页不是 Glata 接待页，不得判已登录。
-        check = self._run(url="https://accounts.feishu.cn/accounts/page/login",
-                          body="Log In With QR Code")
-        self.assertNotEqual(check.exit_code, diag.EXIT_OK)
-
-    def test_login_body_judged_from_dom_not_url(self):
-        check = self._run(body="Log In With QR Code\nScan this QR code with your mobile")
+    def test_no_tab_read_only_never_opens_or_recovers(self):
+        with patch.object(diag.cdp_client, 'is_alive', return_value=True), patch.object(diag, '_dedicated_matched', return_value=True), patch.object(diag.cdp_client, '_pages', return_value=[]), patch.object(diag.cdp_client, 'new_probe_tab') as open_tab:
+            check = diag.check_browser_session(diagnose=True)
         self.assertEqual(check.exit_code, diag.EXIT_BROWSER)
-        self.assertIn("DOM", check.detail)
+        self.assertFalse(check.allow_recover)
+        open_tab.assert_not_called()
 
-    def test_reception_body_ok(self):
-        check = self._run(body="Service Desk | All Tickets | AI Insights | 999")
-        self.assertEqual(check.exit_code, diag.EXIT_OK)
-        self.assertEqual(check.status, "ok")
+    def test_unknown_profile_no_navigation(self):
+        with patch.object(diag.cdp_client, 'is_alive', return_value=True), patch.object(diag, '_dedicated_matched', return_value=False), patch.object(diag.cdp_client, 'new_probe_tab') as open_tab:
+            self.assertEqual(diag.check_browser_session(allow_open=True).exit_code, diag.EXIT_CONFLICT)
+        open_tab.assert_not_called()
 
-    def test_unknown_body_returns_code4_not_no_session(self):
-        check = self._run(body="Some unrelated partial text")
+    def test_active_ai_no_navigation(self):
+        with patch.object(diag.cdp_client, 'is_alive', return_value=True), patch.object(diag, '_dedicated_matched', return_value=True), patch.object(diag, 'existing_process', return_value={'ai_jobs':[{}], 'monitor':[]}), patch.object(diag.cdp_client, 'new_probe_tab') as open_tab:
+            self.assertEqual(diag.check_browser_session(allow_open=True).exit_code, diag.EXIT_CONFLICT)
+        open_tab.assert_not_called()
+
+    def test_unknown_preflight_stops_without_auth_recovery(self):
+        with patch.object(diag.cdp_client, 'is_alive', return_value=True), patch.object(diag, '_dedicated_matched', return_value=True), patch.object(diag, '_navigation_safe', return_value=True), patch.object(diag, '_fresh_probe', return_value=('unknown', None)):
+            check = diag.check_browser_session(allow_open=True, target=diag.cdp_client.DETAIL_URL % '123456')
         self.assertEqual(check.exit_code, diag.EXIT_BROWSER)
-        self.assertEqual(check.status, "unknown")
+        self.assertFalse(check.allow_recover)
 
-    def test_active_ai_present_browser_gate_does_not_open_or_stop(self):
-        # 契约锁定：存在活跃 AI 子进程时，浏览器门禁不得导航开页、不得停专用实例。
-        with patch.object(diag, "existing_process",
-                          return_value={"monitor": [],
-                                        "ai_jobs": [{"pid": 2, "cmd": "oncall_ai_summary.py"}],
-                                        "browser_lines": []}), \
-             patch.object(diag.cdp_client, "is_alive", return_value=True), \
-             patch.object(diag, "_dedicated_matched", return_value=True), \
-             patch.object(diag, "_inspect_pages", return_value=("empty", "", "")), \
-             patch.object(diag.cdp_client, "_open_page") as open_page, \
-             patch.object(diag.cdp_client, "stop_browser") as stop:
-            check = diag.check_browser_session(allow_open=True)
-        open_page.assert_not_called()
-        stop.assert_not_called()
-        self.assertNotEqual(check.exit_code, diag.EXIT_OK)
+    def test_reception_or_stale_detail_cannot_satisfy_a_ticket_probe(self):
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        page = {'id': 'fresh', 'webSocketDebuggerUrl':'ws://fixture'}
+        def snapshot(url, no='123456', fields=True):
+            return {'url':url, 'body':'Service Desk\nAll Tickets\nIT-123456', 'title':'Glata',
+                    'fields':[['Ticket ID','IT-'+no], ['Form Type','Incident']] if fields else []}
+        for snap, expected in [(snapshot(diag._RECEPTION_URL), 'unknown'),
+                               (snapshot(target, '654321'), 'unknown'),
+                               (snapshot(target, fields=False), 'unknown'),
+                               (snapshot(target), 'detail'),
+                               ({'url':CONSENT_URL,'title':'Feishu Authorization','body':CONSENT_BODY}, 'consent')]:
+            with self.subTest(expected=expected), patch.object(diag.cdp_client, '_Conn', return_value=Mock(ev=lambda _:snap)):
+                self.assertEqual(diag._probe_state(page,target), expected)
 
-    def test_pages_enumeration_exception_returns_code4(self):
-        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
-             patch.object(diag, "_ps_browser_lines", return_value=["1234 /x/Chrome --port 9222"]), \
-             patch.object(diag.cdp_client, "_matches_browser_command", return_value=True), \
-             patch.object(diag.cdp_client, "_pages", side_effect=RuntimeError("cdp broken")):
-            check = diag.check_browser_session()
-        self.assertEqual(check.exit_code, diag.EXIT_BROWSER)
+    def test_diagnose_prioritizes_real_consent_over_reception(self):
+        pages = [{'url':diag._RECEPTION_URL},{'url':CONSENT_URL}]
+        with patch.object(diag.cdp_client, '_pages', return_value=pages), patch.object(diag, '_page_dom', side_effect=lambda p: ('Feishu Authorization',CONSENT_BODY) if p==pages[1] else ('Glata',RECEPTION_BODY)):
+            self.assertEqual(diag._inspect_pages()[0], 'consent')
 
-    def test_detail_page_fields_recognized_logged_in_without_reception_word(self):
-        # 契约锁定：已登录工单详情页即便不含接待页词汇，凭真实字段只读可识别为就绪；
-        # 不猜“无号/无会话”。
-        check = self._run(body=DETAIL_BODY)
-        self.assertEqual(check.exit_code, diag.EXIT_OK)
-        self.assertEqual(check.status, "ok")
+    def test_consent_target_strips_all_query_values_and_rejects_other_hosts(self):
+        from urllib.parse import urlencode
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        consent = CONSENT_URL + '&' + urlencode({'state':json.dumps({'ru':target+'?ignore=x', 'pk':'fixture'})})
+        self.assertEqual(diag._consent_ticket(consent), target)
+        self.assertIsNone(diag._consent_ticket(consent.replace('accounts.feishu.cn','example.invalid')))
+        self.assertIsNone(diag._consent_ticket(consent.replace('glata.bytedance.com%2Fens','example.invalid%2Fens')))
 
-    def test_empty_page_allow_open_probes_home_before_judging(self):
-        # 契约锁定：预检安全路径下空 tab/unknown 应先开首页做有界稳态探查，
-        # 而不是在空 tab 上直接判失败；连续两次接待读数一致才放行。
-        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
-             patch.object(diag, "_ps_browser_lines",
-                          return_value=["1234 /x/Chrome --remote-debugging-port=9222 --user-data-dir=/p"]), \
-             patch.object(diag.cdp_client, "_matches_browser_command", return_value=True), \
-             patch.object(diag, "_inspect_pages",
-                          side_effect=[("empty", "", ""),
-                                       ("reception", "", RECEPTION_BODY),
-                                       ("reception", "", RECEPTION_BODY)]), \
-             patch.object(diag.cdp_client, "_open_page") as open_page, \
-             patch.object(diag.cdp_client, "running_browser_mode", return_value="headless"):
-            check = diag.check_browser_session(allow_open=True)
-        open_page.assert_called_once()
-        self.assertEqual(check.exit_code, diag.EXIT_OK)
-
-    def test_unknown_page_allow_open_also_probes_home(self):
-        # 契约锁定：已加载但字段未识别的 unknown 页，预检安全路径下也应回首页探查，
-        # 不直接把 unknown 当不可用。
-        with patch.object(diag.cdp_client, "is_alive", return_value=True), \
-             patch.object(diag, "_ps_browser_lines",
-                          return_value=["1234 /x/Chrome --remote-debugging-port=9222 --user-data-dir=/p"]), \
-             patch.object(diag.cdp_client, "_matches_browser_command", return_value=True), \
-             patch.object(diag, "_inspect_pages",
-                          side_effect=[("unknown", "t", "partial"),
-                                       ("reception", "", RECEPTION_BODY),
-                                       ("reception", "", RECEPTION_BODY)]), \
-             patch.object(diag.cdp_client, "_open_page") as open_page, \
-             patch.object(diag.cdp_client, "running_browser_mode", return_value="headless"):
-            check = diag.check_browser_session(allow_open=True)
-        open_page.assert_called_once()
-        self.assertEqual(check.exit_code, diag.EXIT_OK)
-
-
-class DiagSteadyTests(unittest.TestCase):
-    """稳态 DOM：连续两次一致读数才算就绪；单次 reception/unknown 不放行。"""
-
-    def _wait(self, sequence):
-        with patch.object(diag, "_inspect_pages", side_effect=list(sequence)), \
-             patch.object(diag.time, "sleep", lambda *_: None):
-            return diag._wait_session(time.monotonic() + 30)
-
-    def test_two_consistent_reception_readings_pass(self):
-        with patch.object(diag, "_inspect_pages",
-                          side_effect=[("reception", "t", RECEPTION_BODY),
-                                       ("reception", "t", RECEPTION_BODY)]) as inspect, \
-             patch.object(diag.time, "sleep", lambda *_: None):
-            state = diag._wait_session(time.monotonic() + 30)
-        self.assertEqual(state, "reception")
-        self.assertGreaterEqual(inspect.call_count, 2, "单次 reception 读数即放行，未做连续一致校验")
-
-    def test_reception_then_drift_login_not_steady(self):
-        state = self._wait([("reception", "t", RECEPTION_BODY),
-                            ("login", "t", LOGIN_BODY)])
-        self.assertNotEqual(state, "reception")
-
-    def test_unknown_reading_not_counted_as_steady(self):
-        state = self._wait([("unknown", "t", "partial"),
-                            ("unknown", "t", "partial")])
-        self.assertNotEqual(state, "reception")
+    def test_steady_read_is_for_one_target(self):
+        page = {'id':'fixed'}; target = diag.cdp_client.DETAIL_URL % '123456'
+        states = ['detail','unknown','detail','detail']
+        with patch.object(diag, '_probe_state', side_effect=states) as inspect, patch.object(diag.time, 'sleep'):
+            self.assertEqual(diag._await_probe(page,target,3), 'detail')
+        self.assertEqual(inspect.call_count, len(states))
+        self.assertTrue(all(c.args == (page,target) and 0 < c.kwargs['timeout'] <= 3
+                            for c in inspect.call_args_list))
 
 
 class DiagNotifyTests(unittest.TestCase):
@@ -610,8 +531,8 @@ class DiagOrchestrationTests(unittest.TestCase):
         for p in ps: p.start()
         try:
             code, checks = diag.run_preflight("off", interactive=False, diagnose=False)
-            self.assertEqual(code, diag.EXIT_OK)
-            # 已有 monitor：跳过浏览器与提醒复检
+            self.assertEqual(code, diag.EXIT_CONFLICT)
+            # 竞争启动：预检不允许第二个实例继续
             self.mocks["browser"].assert_not_called()
             self.mocks["notify"].assert_not_called()
         finally:
@@ -667,13 +588,28 @@ class DiagOrchestrationTests(unittest.TestCase):
         for p in ps: p.start()
         try:
             self.mocks["browser"].return_value = _fail(code=4)
-            with patch.object(diag, "recover_headed_login", return_value=0) as rec:
+            with patch.object(diag, "recover_headed_login", return_value=_ok()) as rec:
                 code, checks = diag.run_preflight("off", interactive=True,
                                                   diagnose=False, recover=True)
             self.assertEqual(code, diag.EXIT_OK)
             rec.assert_called_once()
         finally:
             for p in ps: p.stop()
+
+    def test_ready_existing_window_never_reopens_authorization(self):
+        ps = self._patches(monitor=False)
+        for p in ps:
+            p.start()
+        try:
+            with patch.object(diag, 'recover_headed_login') as reopen, patch.object(diag.cdp_client, 'stop_browser') as stop:
+                code, _ = diag.run_preflight('off', interactive=True, recover=True)
+            self.assertEqual(code, diag.EXIT_OK)
+            reopen.assert_not_called()
+            stop.assert_not_called()
+            self.mocks['notify'].assert_called_once()
+        finally:
+            for p in ps:
+                p.stop()
 
     def test_recovery_success_still_runs_notify_gate_and_blocks_on_failure(self):
         # 契约锁定：浏览器恢复成功后仍必须过 notify 门禁；notify 失败不得放行启动 watcher。
@@ -682,7 +618,7 @@ class DiagOrchestrationTests(unittest.TestCase):
         try:
             self.mocks["browser"].return_value = _fail(code=4)
             self.mocks["notify"].return_value = _fail(name="提醒前置", code=diag.EXIT_NOTIFY)
-            with patch.object(diag, "recover_headed_login", return_value=0):
+            with patch.object(diag, "recover_headed_login", return_value=_ok()):
                 code, checks = diag.run_preflight("human", interactive=True,
                                                   diagnose=False, recover=True)
             self.assertEqual(code, diag.EXIT_NOTIFY)
@@ -719,17 +655,25 @@ class DiagOrchestrationTests(unittest.TestCase):
 class DiagRecoveryTests(unittest.TestCase):
     def test_non_tty_refuses_headed_recovery_code4(self):
         with patch.object(diag.sys.stdin, "isatty", return_value=False):
-            self.assertEqual(diag.recover_headed_login(wait=0), diag.EXIT_BROWSER)
+            self.assertEqual(diag.recover_headed_login(wait=0).exit_code, diag.EXIT_BROWSER)
 
     def test_bounded_wait_timeout_code7(self):
-        with patch.object(diag.sys.stdin, "isatty", return_value=True), \
-             patch.object(diag, "existing_process",
-                          return_value={"monitor": [], "ai_jobs": [], "browser_lines": []}), \
-             patch.object(diag.cdp_client, "is_alive", return_value=False), \
-             patch.object(diag.cdp_client, "ensure_chrome", return_value=True), \
-             patch.object(diag.cdp_client, "_open_page"), \
-             patch.object(diag, "_session_rendered", return_value=False):
-            self.assertEqual(diag.recover_headed_login(wait=0), diag.EXIT_RECOVERY_TIMEOUT)
+        monitor_page, auth_page = {'id': 'background'}, {'id': 'visible'}
+        with patch.object(diag.sys.stdin, 'isatty', return_value=True), \
+             patch.object(diag, '_can_switch_browser', return_value=True), \
+             patch.object(diag, '_dedicated_matched', return_value=True), \
+             patch.object(diag.cdp_client, 'is_alive', return_value=True), \
+             patch.object(diag.cdp_client, 'running_browser_mode', return_value='headed'), \
+             patch.object(diag.cdp_client, 'ensure_chrome', return_value=True), \
+             patch.object(diag.cdp_client, 'new_probe_tab', side_effect=[monitor_page, auth_page]), \
+             patch.object(diag.cdp_client, '_probe_window', side_effect=[1, 2]), \
+             patch.object(diag.cdp_client, 'close_probe_tab') as close_tab, \
+             patch.object(diag.cdp_client, 'close_authorization_window') as close_window, \
+             patch.object(diag.cdp_client, 'stop_browser') as stop:
+            self.assertEqual(diag.recover_headed_login(wait=0).exit_code, diag.EXIT_RECOVERY_TIMEOUT)
+        close_tab.assert_called_once_with(monitor_page)
+        close_window.assert_not_called()
+        stop.assert_not_called()
 
     def test_active_monitor_or_ai_blocks_recovery_without_kill(self):
         # 契约锁定：已有 monitor / 活跃 AI 时恢复流程直接退冲突码，不杀业务进程。
@@ -742,73 +686,68 @@ class DiagRecoveryTests(unittest.TestCase):
              patch.object(diag.cdp_client, "stop_browser") as stop, \
              patch.object(os, "kill", side_effect=lambda pid, _=15: killed.append(pid)):
             rc = diag.recover_headed_login(wait=0)
-        self.assertEqual(rc, diag.EXIT_CONFLICT)
+        self.assertEqual(rc.exit_code, diag.EXIT_CONFLICT)
         stop.assert_not_called()
         self.assertEqual(killed, [])
 
-    def test_dedicated_headless_stopped_before_headed_ensure(self):
-        # 契约锁定：归属核验通过后先 stop 专用 headless，再起 headed；
-        # ensure_chrome 本身不允许在两模式间自行切换。
-        calls = []
+    def _recovery(self, monitor_state, *, closed=True, minimized=True):
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        monitor_page, auth_page = {'id': 'background'}, {'id': 'visible'}
+        settings = dict(diag._STARTUP, browser_mode={'value': 'headless', 'source': 'default'})
+        with patch.object(diag.sys.stdin, 'isatty', return_value=True), \
+             patch.object(diag, '_STARTUP', settings), \
+             patch.object(diag, '_can_switch_browser', return_value=True), \
+             patch.object(diag, '_dedicated_matched', return_value=True), \
+             patch.object(diag.cdp_client, 'is_alive', return_value=True), \
+             patch.object(diag.cdp_client, 'running_browser_mode', side_effect=['headless', 'headed', 'headed']), \
+             patch.object(diag.cdp_client, 'stop_browser', return_value=True) as stop, \
+             patch.object(diag.cdp_client, 'ensure_chrome', return_value=True) as ensure, \
+             patch.object(diag.cdp_client, 'new_probe_tab', side_effect=[monitor_page, auth_page]) as op, \
+             patch.object(diag.cdp_client, '_probe_window', side_effect=[1, 2, 1]), \
+             patch.object(diag.cdp_client, 'set_probe_window_state', return_value=minimized) as window, \
+             patch.object(diag, '_await_probe', side_effect=['detail', monitor_state]) as wait, \
+             patch.object(diag.cdp_client, 'navigate_probe_tab') as navigate, \
+             patch.object(diag.cdp_client, 'close_probe_tab') as close_tab, \
+             patch.object(diag.cdp_client, 'close_authorization_window', return_value=closed) as close_window:
+            close_window.side_effect = lambda *_: closed if wait.call_count == 2 else self.fail('复检前关闭了窗口')
+            result = diag.recover_headed_login(30, target=target)
+        stop.assert_called_once_with()  # 只关闭授权前的 headless，授权后绝不关 Chrome。
+        ensure.assert_called_once_with(mode='headed')
+        self.assertEqual([c.args for c in op.call_args_list], [('about:blank',), (target,)])
+        self.assertEqual([c.kwargs for c in op.call_args_list], [{'background': True}, {'new_window': True}])
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [auth_page, monitor_page])
+        navigate.assert_called_once_with(monitor_page, target)
+        if monitor_state == 'detail':
+            close_window.assert_called_once_with(auth_page, monitor_page, 2, 1)
+            window.assert_called_once_with(monitor_page, 'minimized')
+            close_tab.assert_not_called()
+        else:
+            close_window.assert_not_called()
+            window.assert_not_called()
+            close_tab.assert_called_once_with(monitor_page)
+        return result
 
-        def stop():
-            calls.append("stop")
-            return True
+    def test_same_target_rechecked_after_human_confirmation(self):
+        result = self._recovery('detail')
+        self.assertEqual(result.exit_code, diag.EXIT_OK)
+        self.assertIn('临时授权窗口已关闭', result.detail)
 
-        def ensure(mode=None):
-            calls.append("ensure:" + str(mode))
-            return True
+    def test_same_process_recheck_requires_valid_auth(self):
+        result = self._recovery('consent')
+        self.assertEqual(result.exit_code, diag.EXIT_BROWSER)
+        self.assertIn('同一 Chrome 的监控页仍未通过', result.detail)
 
-        proc = {"monitor": [], "ai_jobs": [], "browser_lines": []}
-        with patch.object(diag.sys.stdin, "isatty", return_value=True), \
-             patch.object(diag, "existing_process", return_value=proc), \
-             patch.object(diag.cdp_client, "is_alive", return_value=True), \
-             patch.object(diag, "_dedicated_matched", return_value=True), \
-             patch.object(diag.cdp_client, "stop_browser", side_effect=stop), \
-             patch.object(diag.cdp_client, "ensure_chrome", side_effect=ensure), \
-             patch.object(diag.cdp_client, "_open_page"), \
-             patch.object(diag, "_session_rendered", return_value=True), \
-             patch.object(diag, "check_browser_session", return_value=_ok()):
-            rc = diag.recover_headed_login(wait=30)
-        self.assertEqual(rc, diag.EXIT_OK)
-        self.assertLess(calls.index("stop"), calls.index("ensure:headed"))
+    def test_failed_minimize_warns_without_losing_auth(self):
+        result = self._recovery('detail', minimized=False)
+        self.assertEqual(result.exit_code, diag.EXIT_OK)
+        self.assertEqual(result.status, 'warn')
+        self.assertIn('手动最小化', result.next_step)
 
-    def test_headless_recheck_reopens_glata_page(self):
-        # 契约锁定：回 headless 后必须真实重新打开 Glata 首页，再做稳态 DOM 复检。
-        opened = []
-
-        def open_page(url):
-            opened.append(url)
-            return True
-
-        proc = {"monitor": [], "ai_jobs": [], "browser_lines": []}
-        with patch.object(diag.sys.stdin, "isatty", return_value=True), \
-             patch.object(diag, "existing_process", return_value=proc), \
-             patch.object(diag.cdp_client, "is_alive", return_value=False), \
-             patch.object(diag.cdp_client, "ensure_chrome", return_value=True), \
-             patch.object(diag.cdp_client, "stop_browser"), \
-             patch.object(diag.cdp_client, "_open_page", side_effect=open_page), \
-             patch.object(diag, "_session_rendered", return_value=True), \
-             patch.object(diag, "check_browser_session", return_value=_ok()):
-            rc = diag.recover_headed_login(wait=30)
-        self.assertEqual(rc, diag.EXIT_OK)
-        self.assertTrue(any("glata.bytedance.com" in u for u in opened),
-                        "回 headless 后未重新打开 Glata 页")
-
-    def test_post_headless_empty_tab_recheck_fails_nonzero(self):
-        # 回跳后 headless 复检仍是空 tab/未渲染接待页：恢复不得判 0。
-        proc = {"monitor": [], "ai_jobs": [], "browser_lines": []}
-        with patch.object(diag.sys.stdin, "isatty", return_value=True), \
-             patch.object(diag, "existing_process", return_value=proc), \
-             patch.object(diag.cdp_client, "is_alive", return_value=False), \
-             patch.object(diag.cdp_client, "ensure_chrome", return_value=True), \
-             patch.object(diag.cdp_client, "stop_browser"), \
-             patch.object(diag.cdp_client, "_open_page"), \
-             patch.object(diag, "_session_rendered", return_value=True), \
-             patch.object(diag, "check_browser_session",
-                          return_value=_fail(code=diag.EXIT_BROWSER)):
-            rc = diag.recover_headed_login(wait=30)
-        self.assertNotEqual(rc, diag.EXIT_OK)
+    def test_unconfirmed_close_warns_without_losing_auth(self):
+        result = self._recovery('detail', closed=False)
+        self.assertEqual(result.exit_code, diag.EXIT_OK)
+        self.assertEqual(result.status, 'warn')
+        self.assertIn('未确认临时授权窗口已关闭', result.detail)
 
 
 class DiagMainTests(unittest.TestCase):
@@ -911,6 +850,8 @@ class DiagMainTests(unittest.TestCase):
 
 REPO = Path(__file__).resolve().parent
 RECEPTION_BODY = "Service Desk\nAll Tickets\nAI Insights\n"
+CONSENT_BODY = 'Requests permissions from the following account\nPreviously granted permissions\nAuthorize'
+CONSENT_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/index?redirect_uri=https%3A%2F%2Fglata.bytedance.com%2Ftanna%2Foauth%2Flark'
 LOGIN_BODY = "Log In With QR Code\nScan this QR code with your mobile\n"
 DETAIL_BODY = ("工单编号 GL-241124-001\n标题 接口超时未恢复\n状态 处理中\n"
                "处理人 张三\n优先级 高\n")
@@ -929,6 +870,17 @@ class _CdpHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         cdp = self.server.cdp
+        if self.path.startswith('/json/new?'):
+            target=unquote(self.path.partition('?')[2]); cdp.target=target
+            self._send(200,json.dumps({'id':'synthetic','type':'page','url':target,'webSocketDebuggerUrl':'ws://127.0.0.1:%d/ws' % cdp.ws_port}).encode()); return
+        if self.path.startswith('/json/close/'):
+            target_id = self.path.rsplit('/', 1)[-1]
+            cdp.closed_targets.append(target_id)
+            tab = cdp.background_tabs.pop(target_id, None)
+            if tab and tab['windowId'] != 1 and not any(
+                    p['windowId'] == tab['windowId'] for p in cdp.background_tabs.values()):
+                cdp.windows.pop(tab['windowId'], None)
+            self._send(200,b'OK'); return
         if self.path.startswith("/json/version"):
             body = json.dumps({"Browser": "fake/1",
                                 "webSocketDebuggerUrl": "ws://127.0.0.1:%d/ws" % cdp.ws_port})
@@ -939,8 +891,8 @@ class _CdpHandler(BaseHTTPRequestHandler):
             if (cdp.pages_after_polls is not None
                     and cdp._list_calls > cdp.pages_after_polls):
                 pages = []
-            pages = [dict(t, webSocketDebuggerUrl="ws://127.0.0.1:%d/ws" % cdp.ws_port)
-                     for t in pages]
+            pages = [dict(t, webSocketDebuggerUrl="ws://127.0.0.1:%d/ws/%s" % (cdp.ws_port, t.get('id', 'existing')))
+                     for t in [*pages, *cdp.background_tabs.values()]]
             self._send(200, json.dumps(pages).encode())
         else:
             self._send(404, b"{}")
@@ -988,11 +940,20 @@ class FakeCdp:
 
     def __init__(self):
         self.body = RECEPTION_BODY
+        self.target = "https://glata.bytedance.com/ens/engineer/reception"
         self.pages = [{"type": "page",
                        "url": "https://glata.bytedance.com/ens/engineer/reception"}]
         self.render_after_polls = None  # 整数：前 N 次轮询返回登录态，之后回跳接待页
         self.pages_after_polls = None  # 整数：list 调用超过该次数后返回空 pages
-        self.body_sequence = None  # 列表：按 WS 连接依次返回快照正文
+        self.body_sequence = None  # 仅 DOM 读取推进，不受窗口控制/创建命令影响
+        self.background_tabs = {}
+        self.background_urls = []
+        self.windows = {1: 'normal'}
+        self.closed_targets = []
+        self.authorization_urls = []
+        self.monitor_navigations = []
+        self.keep_extra_auth_tab = False
+        self.reject_minimize = False
         self._polls = 0
         self._list_calls = 0
         self._http = ThreadingHTTPServer(("127.0.0.1", 0), _CdpHandler)
@@ -1028,21 +989,75 @@ class FakeCdp:
             req = b""
             while b"\r\n\r\n" not in req:
                 req += conn.recv(1024)
-            line = [l for l in req.decode().splitlines() if l.startswith("Sec-WebSocket-Key")]
+            headers = req.decode().splitlines()
+            request_path = headers[0].split()[1]
+            ws_target = request_path[4:] if request_path.startswith('/ws/') else None
+            line = [l for l in headers if l.startswith("Sec-WebSocket-Key")]
             key = line[0].split(": ", 1)[1]
             accept = base64.b64encode(hashlib.sha1(
                 (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                           "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
-            body = self._current_body()  # 同一标签页内 title/body 复用同一次快照
+            body = None
             while True:
                 frame = _read_ws_frame(conn)
                 if frame is None:
                     break
                 msg = json.loads(frame)
                 mid = msg.get("id", 1)
-                if msg.get("method") == "Runtime.evaluate":
-                    out = {"id": mid, "result": {"result": {"value": body}}}
+                method = msg.get('method')
+                if method == 'Target.createTarget':
+                    params = msg['params']
+                    url = params['url']
+                    if params.get('newWindow') is True:
+                        self.authorization_urls.append(url)
+                        target_id = 'auth-%d' % len(self.authorization_urls)
+                        window_id = len(self.authorization_urls) + 1
+                        self.windows[window_id] = 'normal'
+                        if self.keep_extra_auth_tab:
+                            self.background_tabs['extra'] = {'id': 'extra', 'type': 'page', 'url': 'about:blank', 'windowId': window_id}
+                    elif params.get('background') is True:
+                        self.background_urls.append(url)
+                        target_id = 'background-%d' % len(self.background_urls)
+                        window_id = max(self.windows)  # 与实际 Chrome 一样，不保证后台新标签仍进旧窗口。
+                    else:
+                        raise AssertionError('expected isolated authorization window or background tab')
+                    self.background_tabs[target_id] = {'id': target_id, 'type': 'page', 'url': url, 'windowId': window_id}
+                    out = {'id': mid, 'result': {'targetId': target_id}}
+                elif method in ('Browser.getWindowForTarget', 'Browser.getWindowBounds'):
+                    params = msg['params']
+                    window_id = (self.background_tabs.get(params.get('targetId'), {}).get('windowId', 1)
+                                 if method == 'Browser.getWindowForTarget' else params['windowId'])
+                    if window_id not in self.windows:
+                        out = {'id': mid, 'error': {'message': 'Browser window not found'}}
+                    else:
+                        out = {'id': mid, 'result': {'windowId': window_id, 'bounds': {'windowState': self.windows[window_id]}}}
+                elif method == 'Browser.setWindowBounds':
+                    state = msg['params']['bounds']['windowState']
+                    if state == 'minimized' and self.reject_minimize:
+                        out = {'id': mid, 'error': {'message': 'synthetic minimize failure'}}
+                    else:
+                        self.windows[msg['params']['windowId']] = state
+                        out = {'id': mid, 'result': {}}
+                elif method == 'Page.navigate':
+                    url = msg['params']['url']
+                    self.background_tabs[ws_target]['url'] = url
+                    self.monitor_navigations.append((ws_target, url))
+                    out = {'id': mid, 'result': {'frameId': 'frame-1'}}
+                elif method == 'Runtime.evaluate':
+                    if body is None:
+                        body = self._current_body()
+                    value = body
+                    if 'url:location.href' in msg['params']['expression']:
+                        current = self.background_tabs.get(ws_target, {}).get('url', self.target)
+                        if not self.pages or (self.pages_after_polls is not None and self._polls > self.pages_after_polls):
+                            value = {'url':'about:blank','title':'','body':'','fields':[]}
+                        elif body == LOGIN_BODY or body == CONSENT_BODY:
+                            value = {'url':CONSENT_URL,'title':'Feishu Authorization','body':body,'fields':[]}
+                        else:
+                            fields = [['Ticket ID','IT-123456'],['Form Type','Incident']] if body == DETAIL_BODY else []
+                            value = {'url':current,'title':'Glata','body':body,'fields':fields}
+                    out = {"id": mid, "result": {"result": {"value": value}}}
                 else:
                     out = {"id": mid, "result": {}}
                 conn.sendall(_ws_frame(json.dumps(out).encode()))
@@ -1053,6 +1068,7 @@ class FakeCdp:
 
     def stop(self):
         self._http.shutdown()
+        self._http.server_close()
         self._ws.close()
 
 
@@ -1094,9 +1110,12 @@ class RealPipelineTests(unittest.TestCase):
         shim = (
             "\n# ---- test fixture shim: Chrome 进程生命周期由夹具接管 ----\n"
             "def stop_browser(wait=5):\n"
+            "    with open('browser-lifecycle', 'a') as f: f.write('stop\\n')\n"
             "    return True\n"
             "def ensure_chrome(start=True, wait=15, mode=None):\n"
-            "    return True\n"
+            "    with open('browser-lifecycle', 'a') as f: f.write('ensure '+str(mode)+'\\n')\n"
+            "    global _fixture_mode; _fixture_mode=mode; return True\n"
+            "def running_browser_mode(): return globals().get('_fixture_mode') or os.environ.get('FIXTURE_BROWSER_MODE', 'headless')\n"
             "def _open_page(url):\n"
             "    return True\n"
         )
@@ -1134,6 +1153,9 @@ class RealPipelineTests(unittest.TestCase):
             '  if [ "$pid" = "$FAKE_PID" ]; then echo "$FAKE_PID $FAKE_PS_CMD"; fi\n'
             "  exit 0\n"
             "fi\n"
+            'if [ "${1:-}" = "-ax" ] && [ "${3:-}" = "command=" ]; then\n'
+            '  printf \'%s\\n\' "$FAKE_PS_LINES" | while IFS= read -r line; do printf \'%s\\n\' "${line#* }"; done\n'
+            '  exit 0\nfi\n'
             "printf '%s\\n' \"$FAKE_PS_LINES\"\n"
             "exit 0\n")
         (self.bin / "ps").write_text(ps_fake)
@@ -1157,6 +1179,7 @@ class RealPipelineTests(unittest.TestCase):
         env["GLATA_CDP_PROFILE"] = str(self.root / "profile")
         env["GLATA_CHROME_BIN"] = str(self.bin / "fakechrome")
         env["DOUBAO_CLI_BIN"] = str(self.bin / "doubao")
+        env["GLATA_DOM_WAIT"] = "3"
         env["GLATA_MODEL_HEALTH_TIMEOUT"] = "5"
         env["FAKE_PS_LINES"] = ""
         env["FAKE_PID"] = ""
@@ -1192,14 +1215,97 @@ class RealPipelineTests(unittest.TestCase):
                 data = None
         return p.returncode, data, p.stdout + p.stderr
 
-    def run_start_sh(self, *args, **env_extra):
+    def run_start_sh(self, *args, tty=False, **env_extra):
         env = self._env(**env_extra)
-        # start.sh 内 python3 指向同一解释器；脚本/模块在沙盒根目录
         (self.bin / "python3").symlink_to(sys.executable)
-        p = subprocess.run(["bash", str(self.root / "start.sh"), *args],
-                           env=env, cwd=str(self.root),
-                           capture_output=True, text=True, timeout=90)
+        master, slave = pty.openpty() if tty else (None, None)
+        try:
+            p = subprocess.run(["bash", str(self.root / "start.sh"), *args],
+                               env=env, cwd=str(self.root), stdin=slave if tty else subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=90)
+        finally:
+            if tty:
+                os.close(master); os.close(slave)
         return p.returncode, p.stdout + p.stderr
+
+    def test_start_sh_consent_after_detail_probe_blocks_non_tty(self):
+        self.cdp.body = CONSENT_BODY
+        rc, out = self.run_start_sh(FAKE_PS_LINES=self._match_line(),
+                                    GLATA_HOME_URL=diag.cdp_client.DETAIL_URL % '123456')
+        self.assertEqual(rc, 4, out)
+        self.assertIn('Authorize', out)
+        self.assertFalse((self.root / '.watch.pid').exists())
+
+    def test_start_sh_consent_timeout_does_not_start(self):
+        self.cdp.body = CONSENT_BODY
+        rc, out = self.run_start_sh(tty=True, FAKE_PS_LINES=self._match_line(), GLATA_LOGIN_WAIT='2',
+                                    GLATA_HOME_URL=diag.cdp_client.DETAIL_URL % '123456')
+        self.assertEqual(rc, 7, out)
+        self.assertIn('新开的专用授权窗口', out)
+        self.assertFalse((self.root / '.watch.pid').exists())
+        self.assertIn('auth-1', self.cdp.background_tabs)
+        self.assertEqual(self.cdp.windows[2], 'normal')
+        self.assertNotIn('background-1', self.cdp.background_tabs)
+
+    def test_start_sh_confirm_then_same_ticket_and_background_recheck(self):
+        self.cdp.body_sequence = [CONSENT_BODY, CONSENT_BODY, DETAIL_BODY, DETAIL_BODY, DETAIL_BODY, DETAIL_BODY]
+        # 用本地合成 watcher 记录调度次数；不发消息、不启动真实常驻进程。
+        (self.root / 'watch_and_run.py').write_text("from pathlib import Path\nwith Path('started').open('a') as f: f.write('watch\\n')\n")
+        rc, out = self.run_start_sh(tty=True, FAKE_PS_LINES=self._match_line(), GLATA_BG='1',
+                                    GLATA_HOME_URL=diag.cdp_client.DETAIL_URL % '123456')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.root / 'started').read_text().splitlines(), ['watch'])
+        self.assertIn('同一 Chrome 会话中的监控页已通过复检', out)
+        self.assertIn('临时授权窗口已关闭', out)
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        self.assertEqual(self.cdp.background_urls, ['about:blank'])
+        self.assertEqual(self.cdp.authorization_urls, [target])
+        self.assertEqual(self.cdp.monitor_navigations, [('background-1', target)])
+        self.assertEqual(self.cdp.windows, {1: 'minimized'})
+        self.assertIn('auth-1', self.cdp.closed_targets)
+        self.assertNotIn('background-1', self.cdp.closed_targets)
+        self.assertEqual(self.cdp.background_tabs['background-1']['windowId'], 1)
+        self.assertEqual((self.root / 'browser-lifecycle').read_text().splitlines(), ['stop', 'ensure headed'])
+
+    def test_start_sh_same_session_reauth_after_return_does_not_start(self):
+        self.cdp.body_sequence = [CONSENT_BODY, CONSENT_BODY, DETAIL_BODY, DETAIL_BODY, CONSENT_BODY, CONSENT_BODY]
+        rc, out = self.run_start_sh(tty=True, FAKE_PS_LINES=self._match_line(),
+                                    GLATA_HOME_URL=diag.cdp_client.DETAIL_URL % '123456')
+        self.assertEqual(rc, 4, out)
+        self.assertIn('原页面已回跳，但同一 Chrome 的监控页仍未通过', out)
+        self.assertFalse((self.root / '.watch.pid').exists())
+        self.assertEqual(self.cdp.windows, {1: 'normal', 2: 'normal'})
+        self.assertNotIn('auth-1', self.cdp.closed_targets)
+        self.assertIn('background-1', self.cdp.closed_targets)
+        self.assertEqual((self.root / 'browser-lifecycle').read_text().splitlines(), ['stop', 'ensure headed'])
+
+    def test_preserves_user_tab_in_authorization_window(self):
+        self.cdp.keep_extra_auth_tab = True
+        self.cdp.body_sequence = [CONSENT_BODY, CONSENT_BODY] + [DETAIL_BODY] * 4
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        rc, _, out = self.run_diag('--preflight', '--recover-on-login', tty=True,
+                                   FAKE_PS_LINES=self._match_line(), GLATA_HOME_URL=target)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('未确认临时授权窗口已关闭', out)
+        self.assertIn('auth-1', self.cdp.closed_targets)
+        self.assertNotIn('extra', self.cdp.closed_targets)
+        self.assertIn('extra', self.cdp.background_tabs)
+        self.assertIn('background-1', self.cdp.background_tabs)
+        self.assertEqual(self.cdp.windows, {1: 'minimized', 2: 'normal'})
+
+    def test_running_headed_reuses_session_without_foreground_recovery(self):
+        self.cdp.body = DETAIL_BODY
+        self.cdp.windows[1] = 'minimized'
+        target = diag.cdp_client.DETAIL_URL % '123456'
+        line = self._match_line().replace('--headless=new ', '')
+        rc, _, out = self.run_diag('--preflight', '--recover-on-login', tty=True,
+                                   FAKE_PS_LINES=line, FIXTURE_BROWSER_MODE='headed', GLATA_HOME_URL=target)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('[恢复]', out)
+        self.assertFalse((self.root / 'browser-lifecycle').exists())
+        self.assertEqual(self.cdp.background_urls, [target])
+        self.assertEqual(self.cdp.windows, {1: 'minimized'})
+        self.assertFalse(self.cdp.authorization_urls)
 
     # -- 依赖 / 身份 --------------------------------------------------------
 
@@ -1209,7 +1315,7 @@ class RealPipelineTests(unittest.TestCase):
         rc, data, out = self.run_diag("--preflight", "--json", **env)
         self.assertEqual(rc, 1)
         self.assertEqual(data["exit_code"], 1)
-        self.assertIn("doubao", data["checks"][1]["detail"])
+        self.assertIn("doubao", data["checks"][-1]["detail"])
 
     def test_lark_token_missing_code2(self):
         rc, data, out = self.run_diag("--preflight", "--json",
@@ -1234,7 +1340,7 @@ class RealPipelineTests(unittest.TestCase):
     def test_detail_page_fields_recognized_pipeline_code0(self):
         # 已登录详情页无接待词汇，凭真实字段只读识别为就绪；不猜无号。
         self.cdp.body = DETAIL_BODY
-        rc, data, out = self.run_diag("--preflight", "--json",
+        rc, data, out = self.run_diag("--preflight", "--json", GLATA_HOME_URL=diag.cdp_client.DETAIL_URL % "123456",
                                       FAKE_PS_LINES=self._match_line())
         self.assertEqual(rc, 0)
         self.assertEqual(data["exit_code"], 0)
@@ -1291,27 +1397,27 @@ class RealPipelineTests(unittest.TestCase):
 
     # -- headed 恢复管线（TTY + 有界等待） ----------------------------------
 
-    def test_headed_recovery_then_headless_recheck_code0(self):
-        self.cdp.render_after_polls = 1  # 首次轮询登录态，第二次回跳接待页
+    def test_headed_recovery_then_same_browser_recheck_code0(self):
+        self.cdp.render_after_polls = 2  # 先连续读到登录态，再模拟本人确认
         rc, data, out = self.run_diag("--preflight", "--json", "--recover-on-login",
                                       tty=True, GLATA_LOGIN_WAIT="30",
                                       FAKE_PS_LINES=self._match_line())
         self.assertEqual(rc, 0)
         self.assertEqual(data["exit_code"], 0)
 
-    def test_headless_recheck_empty_then_two_consistent_reception_code0(self):
-        # 回切 headless：首次空 body，随后两次连续接待读数一致，才判恢复成功。
-        self.cdp.body_sequence = ["", RECEPTION_BODY, RECEPTION_BODY]
+    def test_same_browser_recheck_empty_then_two_consistent_reception_code0(self):
+        # 新后台标签首次空 body，随后两次连续接待读数一致，才判恢复成功。
+        self.cdp.body_sequence = [LOGIN_BODY, LOGIN_BODY, RECEPTION_BODY, RECEPTION_BODY, "", RECEPTION_BODY, RECEPTION_BODY]
         rc, data, out = self.run_diag("--preflight", "--json", "--recover-on-login",
                                       tty=True, GLATA_LOGIN_WAIT="30",
                                       FAKE_PS_LINES=self._match_line())
         self.assertEqual(rc, 0)
         self.assertEqual(data["exit_code"], 0)
 
-    def test_recovery_headless_recheck_empty_tab_pipeline_nonzero(self):
-        # 回跳后 headless 复检只剩空 tab：不得判恢复成功。
-        self.cdp.render_after_polls = 1
-        self.cdp.pages_after_polls = 2
+    def test_recovery_background_tab_empty_pipeline_nonzero(self):
+        # 回跳后，后台标签未实际加载业务页：不得判恢复成功。
+        self.cdp.render_after_polls = 2
+        self.cdp.pages_after_polls = 4
         rc, data, out = self.run_diag("--preflight", "--json", "--recover-on-login",
                                       tty=True, GLATA_LOGIN_WAIT="30",
                                       FAKE_PS_LINES=self._match_line())
@@ -1335,8 +1441,8 @@ class RealPipelineTests(unittest.TestCase):
         rc, data, out = self.run_diag("--preflight", "--json",
                                       FAKE_PS_LINES=line, FAKE_PID="1234",
                                       FAKE_PS_CMD="watch_and_run.py --interval 2 --notify-mode off")
-        self.assertEqual(rc, 0)
-        self.assertEqual(data["exit_code"], 0)
+        self.assertEqual(rc, diag.EXIT_CONFLICT)
+        self.assertEqual(data["exit_code"], diag.EXIT_CONFLICT)
 
     # -- start.sh 只读诊断分流 ---------------------------------------------
 

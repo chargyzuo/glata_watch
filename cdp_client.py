@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from urllib.parse import parse_qs, quote, urlsplit
 
 import project_config
 
@@ -160,28 +161,193 @@ def stop_browser(wait=5):
 
 
 def login_help():
-    return ("工单页需要重新登录 Glata（飞书 CLI 授权与网页登录是两回事）。"
-            "先 bash stop.sh --all；再 GLATA_BROWSER_MODE=headed bash start.sh，"
-            "在专用窗口中完成登录；登录后 bash stop.sh --all，再按原参数 bash start.sh，"
-            "即恢复后台浏览器。独立 profile 会保留，不删除登录数据。")
+    return ("工单页需要重新登录 Glata（不同于飞书 CLI 授权）。"
+            "待分析任务结束并停止监控后，在本机终端运行 bash start.sh，由本人在专用窗口扫码。")
+
+
+def consent_help():
+    return ("Glata 网页等待本人点击 Authorize / 授权（不是飞书 CLI 授权失效）。"
+            "待分析任务结束并停止监控后，在本机终端运行 bash start.sh。")
 
 
 def _pages():
     return [t for t in _gj("/json/list") if t.get("type") == "page"]
 
 
-def _pick_page():
-    """优先复用已打开的 Glata 页，避免每次新开 tab。"""
-    pages = _pages()
-    for t in pages:
-        if "glata.bytedance.com" in (t.get("url") or ""):
-            return t
-    for t in pages:
-        if (t.get("url") or "").startswith("about:") or t.get("url", "").startswith("chrome://newtab"):
-            return t
-    if pages:
-        return pages[0]
+def _origin(url):
+    try:
+        u = urlsplit(url or '')
+        if u.scheme == 'https' and u.port in (None, 443) and u.username is None and u.password is None:
+            return u.hostname, u.path
+    except (TypeError, ValueError):
+        pass
+    return None, ''
+
+
+GLATA_HOST = 'glata.bytedance.com'
+ACCOUNT_HOSTS = {'accounts.feishu.cn', 'accounts.larkoffice.com', 'accounts.larksuite.com'}
+_CONSENT_TEXT = re.compile(r'requests permissions from the following account|previously granted permissions|请求以下权限|申请以下权限|已授权的权限', re.I)
+_CONSENT_ACTION = re.compile(r'^\s*(?:authorize|allow|同意授权|同意|允许|授权)\s*$', re.I | re.M)
+
+
+def glata_auth_redirect(url, depth=0):
+    """只核对飞书官方回调是否指向 Glata；绝不重放/输出 URL 查询参数。"""
+    host, _ = _origin(url)
+    if host not in ACCOUNT_HOSTS or depth > 2:
+        return False
+    for callback in parse_qs(urlsplit(url).query).get('redirect_uri', []):
+        if _origin(callback) == (GLATA_HOST, '/tanna/oauth/lark') or glata_auth_redirect(callback, depth+1):
+            return True
+    return False
+
+
+def auth_screen(url, title, body):
+    host, path = _origin(url)
+    if host not in ACCOUNT_HOSTS and host != GLATA_HOST:
+        return None
+    body = body or ''
+    if host in ACCOUNT_HOSTS:
+        # 须为授权界面的组合证据，不能把工单正文里的「授权/Authorize」误分类。
+        consent_text = _CONSENT_TEXT.search(body)
+        consent_action = _CONSENT_ACTION.search(body)
+        if (consent_text or consent_action) and (consent_text or 'authorization' in (title or '').lower()
+                or '授权' in (title or '') or path.startswith('/open-apis/authen/')):
+            return 'consent'
+    if host in ACCOUNT_HOSTS or 'login' in path.lower():
+        if any(s in body.casefold() for s in ('log in with qr code', '扫码登录', 'scan this qr code')):
+            return 'login'
     return None
+
+
+def _pick_page():
+    """优先真正的 Glata 标签；仅在没有可用业务页时复用明确回跳 Glata 的专用授权页。"""
+    pages = _pages()
+    for page in pages:
+        if _origin(page.get('url'))[0] == GLATA_HOST:
+            return page
+    return (next((p for p in pages if glata_auth_redirect(p.get('url'))), None)
+            or next((p for p in pages if p.get('url') in ('about:blank', 'chrome://newtab/')), None))
+
+
+def new_probe_tab(url, background=False, *, new_window=False):
+    """在同一浏览器会话创建目标；创建结果不明时不重放。"""
+    if background and new_window:
+        raise ValueError('授权窗口必须是前台窗口')
+    if _origin(url)[0] != GLATA_HOST and not (background and url == 'about:blank'):
+        raise ValueError('探测入口不属于 Glata')
+    if background or new_window:
+        # 先在原窗口占一个后台标签，再单独开可见授权窗口；两者共用会话。
+        params = {'url': url, 'background': True} if background else {'url': url, 'newWindow': True}
+        conn = _Conn(_gj('/json/version', timeout=2)['webSocketDebuggerUrl'], timeout=3)
+        try:
+            target = (conn.call('Target.createTarget', params).get('result') or {}).get('targetId')
+        finally:
+            conn.close()
+        if not target:
+            raise GlataPageUnavailable('未取得新建页面的标识')
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            for page in _pages():
+                if page.get('id') == target and page.get('webSocketDebuggerUrl'):
+                    return page
+            time.sleep(.1)
+        close_probe_tab({'id': target})
+        raise GlataPageUnavailable('未取得后台探测标签连接')
+    req = urllib.request.Request(BASE + '/json/new?' + quote(url, safe=':/'), method='PUT')
+    with urllib.request.urlopen(req, timeout=5) as response:
+        page = json.load(response)
+    if not page.get('id') or not page.get('webSocketDebuggerUrl'):
+        raise GlataPageUnavailable('未取得探测标签标识')
+    return page
+
+
+def close_probe_tab(page):
+    """仅关闭本次创建的标签，不操作其他页面。"""
+    target = str(page['id'])
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', target):
+        raise ValueError('探测标签标识无效')
+    with urllib.request.urlopen(BASE + '/json/close/' + target, timeout=3) as response:
+        response.read()
+
+
+def _probe_window(page):
+    conn = _Conn(page['webSocketDebuggerUrl'], timeout=2)
+    try:
+        result = conn.call('Browser.getWindowForTarget', {'targetId': page['id']}).get('result') or {}
+        window_id = result.get('windowId')
+        return window_id if type(window_id) is int else None
+    finally:
+        conn.close()
+
+
+def navigate_probe_tab(page, url):
+    """复检时导航已预留的后台标签，绝不复用授权窗口或当前活动标签。"""
+    if _origin(url)[0] != GLATA_HOST:
+        raise ValueError('探测入口不属于 Glata')
+    conn = _Conn(page['webSocketDebuggerUrl'], timeout=3)
+    try:
+        response = conn.call('Page.navigate', {'url': url})
+        result = response.get('result') or {}
+        if 'error' in response or result.get('errorText') or not result.get('frameId'):
+            raise GlataPageUnavailable('监控标签导航失败')
+    finally:
+        conn.close()
+
+
+def close_authorization_window(page, monitor_page, auth_window, monitor_window):
+    """只关闭自己创建的授权标签；最后一个标签关闭时 Chrome 会关闭该窗口。"""
+    if (auth_window is None or monitor_window is None or auth_window == monitor_window
+            or page['id'] == monitor_page['id']):
+        return False
+    if _probe_window(monitor_page) != monitor_window:
+        return False
+    # 同一标签如果被手动移到其他窗口，不把它或那个窗口当成原授权窗口。
+    present = any(tab.get('id') == page['id'] for tab in _pages())
+    if present and _probe_window(page) != auth_window:
+        return False
+    if present:
+        try:
+            close_probe_tab(page)
+        except OSError:
+            pass  # 结果不明时仅读回，绝不重复发送关闭请求。
+    conn = _Conn(monitor_page['webSocketDebuggerUrl'], timeout=2)
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            result = conn.call('Browser.getWindowBounds', {'windowId': auth_window})
+            if (result.get('error') or {}).get('message') == 'Browser window not found':
+                return not any(tab.get('id') == page['id'] for tab in _pages())
+            time.sleep(.1)
+        return False  # 若用户在授权窗另开了其他标签，不关闭这些标签。
+    finally:
+        conn.close()
+
+
+def set_probe_window_state(page, state):
+    """只处理该 CDP 标签所属的专用窗口；不结束进程或更改登录数据。"""
+    if state not in ('normal', 'minimized'):
+        raise ValueError('不支持的窗口状态')
+    conn = _Conn(page['webSocketDebuggerUrl'], timeout=2)
+    try:
+        info = conn.call('Browser.getWindowForTarget', {'targetId': page['id']}).get('result') or {}
+        if 'windowId' not in info:
+            return False
+        current = (info.get('bounds') or {}).get('windowState')
+        if current == state or (state == 'normal' and current in ('maximized', 'fullscreen')):
+            return True
+        params = {'windowId': info['windowId']}
+        result = conn.call('Browser.setWindowBounds', {**params, 'bounds': {'windowState': state}})
+        if 'error' in result:
+            return False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            result = conn.call('Browser.getWindowBounds', params).get('result') or {}
+            if (result.get('bounds') or {}).get('windowState') == state:
+                return True
+            time.sleep(.1)
+        return False
+    finally:
+        conn.close()
 
 
 def _open_page(url):
@@ -202,9 +368,9 @@ def _open_page(url):
 
 
 class _Conn(object):
-    def __init__(self, ws_url):
+    def __init__(self, ws_url, timeout=25):
         import websocket
-        self.ws = websocket.create_connection(ws_url, timeout=25)
+        self.ws = websocket.create_connection(ws_url, timeout=timeout)
         self.mid = 0
 
     def call(self, method, params=None):
@@ -439,34 +605,39 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
     if not ensure_chrome():
         raise GlataPageUnavailable("调试浏览器未启动，且自动拉起失败（检查 Chrome 路径/端口 %d）" % CDP_PORT)
 
+    target = DETAIL_URL % str(ticket_no)
     page = _pick_page()
-    if not page:
-        # tab 被关光了：直接开一个工单详情页，顺带省掉后面一次导航
-        _open_page(DETAIL_URL % str(ticket_no))
-        page = _pick_page()
-    if not page:
-        raise GlataPageUnavailable("调试浏览器里没有可用页面，自动新建 tab 也失败")
-
+    fresh = page is None
+    if fresh:
+        try:
+            page = new_probe_tab(target)  # 重定向后仍跟踪同一标签，不会误选其他旧页。
+        except (OSError, ValueError) as exc:
+            raise GlataPageUnavailable('无法打开 Glata 工单详情页') from exc
     conn = _Conn(page["webSocketDebuggerUrl"])
     try:
         conn.call("Page.enable")
-        target = DETAIL_URL % str(ticket_no)
-        conn.call("Page.navigate", {"url": target})
+        if not fresh:
+            conn.call("Page.navigate", {"url": target})
 
         deadline = time.time() + timeout
         text = ""
         login_hits = 0
+        consent = False
         ts_audit_tried = False
         candidate_reads = 0
         while time.time() < deadline:
             time.sleep(poll)
             text = conn.ev("document.body.innerText") or ""
             f = parse_fields(text)
-            # 导航瞬间可能读到上一页残留的登录文案，连续命中才算真的未登录
-            if f.get("_login_page") and not f.get("chat_id"):
+            # 飞书 consent 有别于扫码登录；回调中出现 Glata 域名不代表已进入详情页。
+            # 只在疑似授权界面额外读取实时 origin/title，不输出授权链接或账户信息。
+            consent = False
+            if _CONSENT_TEXT.search(text) or _CONSENT_ACTION.search(text):
+                consent = auth_screen(conn.ev('location.href'), conn.ev('document.title'), text) == 'consent'
+            if consent or (f.get("_login_page") and not f.get("chat_id")):
                 login_hits += 1
                 if login_hits >= 3:
-                    raise GlataLoginRequired(login_help())
+                    raise GlataLoginRequired(consent_help() if consent else login_help())
                 continue
             login_hits = 0
             # 告警工单（Form Type=Alert）没有值班号群，等 chat_id 只会白等 30 秒
@@ -511,8 +682,8 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
                 return f
 
         f = parse_fields(text)
-        if f.get("_login_page"):
-            raise GlataLoginRequired(login_help())
+        if consent or f.get("_login_page"):
+            raise GlataLoginRequired(consent_help() if consent else login_help())
         if f.get("explicit_no_session"):
             f["ticket_no"] = str(ticket_no)
             f["url"] = target
@@ -531,11 +702,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="专用调试浏览器：默认后台运行；飞书 CLI 授权不等于 Glata 网页登录")
     parser.add_argument("ticket_no", nargs="?", help="需要读取的工单号")
     parser.add_argument("--ensure-browser", action="store_true", help="仅确保浏览器在线，不读取工单或触发 AI")
+    parser.add_argument("--require-browser", action="store_true", help="只验证专用浏览器仍在线；不自动重启")
     parser.add_argument("--stop-browser", action="store_true", help="仅关闭匹配端口/profile 的专用浏览器，不删登录数据")
     args = parser.parse_args(argv)
     try:
         if args.stop_browser:
             return 0 if stop_browser() else 4
+        if args.require_browser:
+            if not is_alive() or running_browser_mode() not in ('headless', 'headed'):
+                raise RuntimeError('刚预检的专用浏览器已离线或无法核实；未启动监控、未重新打开 Chrome，请重新运行 bash start.sh')
+            return 0
         if args.ensure_browser:
             mode = browser_mode()
             was_alive = is_alive()
