@@ -1,4 +1,6 @@
 """同工单去重、进程锁、完成凭据和会话保存回归；仅合成数据，无真实CLI/电话。"""
+from contextlib import ExitStack, redirect_stdout
+import io
 import concurrent.futures
 import json
 import os
@@ -226,6 +228,129 @@ with patch.object(core,'ONCALL_DIR',str(root)),patch.object(core,'log'),patch.ob
             self.assertNotIn('--resume',argv)
             self.assertEqual(argv[argv.index('--model')+1],ai.MODEL)
             self.assertEqual(argv.count('-C'),1)
+
+
+class AlertRepairFlowTests(unittest.TestCase):
+    """入口至完成凭据的跨次重试：用真实文件和 argv、合成 CLI 返回，不碰业务状态。"""
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.key = guard.task_key('synthetic-ticket', 'round-1')
+        self.report = self.root / (self.key + '_summary.md')
+        self.chat = 'fixture chat snapshot; never resend this'
+        self.history = 'fixture history; never resend this'
+        self.fixed = ai.ahw.parse_epoch('2026-01-20 11:34:47')
+        self.window = ai.ahw.build_window('oc_fixture_alert', 3, now=self.fixed)
+        self.alerts = ai.ahw.ReferenceResult(window=self.window, rejected=[
+            {'message_id':'om_bad', '_epoch':self.fixed-25, 'reason':'not_directly_relevant'}])
+        def mocked(obj, name, **kwargs):
+            return stack.enter_context(patch.object(obj, name, **kwargs))
+        mocked(ai.core, 'ONCALL_DIR', new=str(self.root))
+        mocked(ai, 'SESS_FILE', new=str(self.root / 'sessions.json'))
+        mocked(ai.core, 'LarkRunner'); mocked(ai.core, 'log')
+        mocked(ai, 'get_skill_execution_policy', return_value={'state':'legacy','reason':'fixture','ai_execution_allowed':True})
+        mocked(ai, 'get_alert_history_days', return_value=3)
+        mocked(ai, 'resolve_target', return_value=('oc_fixture', 'fixture', 'oc_fixture', {'ticket_no':'synthetic-ticket'}))
+        self.chats = mocked(ai, 'load_stage2_messages', return_value=[{'content':self.chat}])
+        mocked(ai.core, 'fetch_chat_messages', side_effect=AssertionError('no external calls'))
+        mocked(ai, 'history_mod', new=Mock(build_block=Mock(return_value=self.history)))
+        self.refs = mocked(ai, '_fetch_alert_references', return_value=('（没有合格告警）', self.alerts))
+        mocked(ai, 'ALERT_REFERENCE_CHAT_ID', new='oc_fixture_alert')
+        self.cli = mocked(ai.subprocess, 'run')
+        mocked(sys, 'argv', new=['ai', '--chat-id', 'oc_fixture', '--no-ocr', '--task-key', self.key])
+        stack.enter_context(redirect_stdout(io.StringIO()))
+
+    def run_turn(self, answer='', sid='original', rc=0):
+        meta = json.dumps({'type':'session', 'session_id':sid}) if sid else ''
+        self.cli.return_value = SimpleNamespace(stdout=answer, stderr=meta, returncode=rc)
+        return ai.main()
+
+    def prompt(self, i):
+        argv = self.cli.call_args_list[i].args[0]
+        return argv[argv.index('-p')+1]
+
+    def block(self, sid='original'):
+        self.assertEqual(self.run_turn('错误证据 [alert-ref:om_bad]', sid), 11)
+        self.assertFalse(self.report.exists())
+        self.assertIsNone(guard.completed_report(self.root, self.key))
+
+    def test_window_only_completes_with_one_opener(self):
+        rendered = '查询窗口：2026-01-17 11:34 至 2026-01-20 11:34，未召回直接相关告警。'
+        self.assertEqual(self.run_turn('## 五、告警参考来源\n'+rendered), 0)
+        self.assertEqual(self.run_turn(), 0)
+        self.assertEqual(self.cli.call_count, 1)
+        self.assertIn('2026-01-20 11:34', self.prompt(0))
+        self.assertIn('2026-01-17 11:34', self.prompt(0))
+        self.assertIn(rendered, self.report.read_text())
+
+    def test_reject_then_only_repair_original_until_approved(self):
+        self.block()
+        self.assertIn(self.chat, self.prompt(0))
+        self.assertIn(self.history, self.prompt(0))
+        self.assertEqual(self.run_turn('仍然错误 [alert-ref:om_other]'), 11)
+        self.assertFalse(self.report.exists())
+        self.refs.return_value = ('[alert-ref:om_allowed] 合成告警', ai.ahw.ReferenceResult(
+            accepted=[{'message_id':'om_allowed'}], window=self.window))
+        self.assertEqual(self.run_turn('## 五、告警参考来源\n已修订 [alert-ref:om_allowed]。'), 0)
+        self.assertEqual(self.run_turn(), 0)  # 完成凭据抑制进一步调用
+        self.assertEqual(self.cli.call_count, 3)
+        self.assertEqual(self.chats.call_count, 1)
+        self.assertEqual(ai.history_mod.build_block.call_count, 1)
+        for index in (1, 2):
+            argv = self.cli.call_args_list[index].args[0]; p = self.prompt(index)
+            self.assertEqual(argv[argv.index('--resume')+1], 'original')
+            self.assertIn('只修订', p); self.assertIn(pb.user_communication_policy(), p)
+            for unrelated in (self.chat, self.history, '你现在是一个', 'om_bad'):
+                self.assertNotIn(unrelated, p)
+        self.assertIn('om_allowed', self.prompt(2)); self.assertNotIn('om_bad', self.report.read_text())
+        self.assertEqual(guard.completed_report(self.root, self.key), str(self.report))
+        self.assertFalse(ai._repair_path(self.key).exists())
+
+    def test_acknowledgment_cannot_replace_original_report(self):
+        outline = '## 四、内部资料检索结果\n合成资料\n## 五、告警参考来源\n'
+        self.assertEqual(self.run_turn(outline+'[alert-ref:om_bad]'), 11)
+        self.assertEqual(self.run_turn('已删除不相关告警。'), 11)
+        self.assertFalse(self.report.exists())
+        self.assertEqual(self.run_turn(outline+'未取得直接相关告警。'), 0)
+        self.assertEqual(self.chats.call_count, 1)
+
+    def test_missing_initial_session_id_never_reopens(self):
+        self.block(sid=None)
+        self.assertEqual(self.run_turn(), 11)
+        self.assertEqual(self.cli.call_count, 1); self.assertFalse(self.report.exists())
+
+    def test_rebound_session_refused_before_even_reading_alerts(self):
+        self.block(); ai.save_sessions({self.key:'different'})
+        self.assertEqual(self.run_turn(), 11)
+        self.assertEqual(self.cli.call_count, 1); self.assertEqual(self.refs.call_count, 1)
+
+    def test_repair_rejects_unconfirmed_or_changed_cli_session(self):
+        self.block()
+        for sid in (None, 'different'):
+            self.assertEqual(self.run_turn('not acceptable', sid=sid), 10)
+            self.assertFalse(self.report.exists()); self.assertTrue(ai._repair_path(self.key).exists())
+            self.assertEqual(ai.session_id_for(self.key), 'original')
+        self.assertEqual(self.run_turn('CLI error', sid=None, rc=1), 6)
+        self.assertEqual(self.run_turn('修订完毕；无可用引用。'), 0)
+        for i in range(1,self.cli.call_count): self.assertIn('只修订',self.prompt(i))
+
+    def test_timeout_during_repair_does_not_revert_to_full_or_normal_continuation(self):
+        self.block()
+        self.cli.side_effect = subprocess.TimeoutExpired(['fixture'], 1)
+        self.assertEqual(ai.main(), 4)
+        self.cli.side_effect = None
+        self.assertEqual(self.run_turn('修订完毕，无可用告警。'), 0)
+        self.assertIn('只修订', self.prompt(2)); self.assertNotIn(self.chat, self.prompt(2))
+        self.assertEqual(self.chats.call_count, 1)
+
+    def test_corrupt_repair_state_or_snapshot_never_triggers_cli(self):
+        self.block()
+        (self.root / (self.key+'_chat.txt')).write_text('changed')
+        self.assertEqual(self.run_turn(), 10)
+        ai._repair_path(self.key).write_text('{}')
+        self.assertEqual(self.run_turn(), 10)
+        self.assertEqual(self.cli.call_count, 1); self.assertFalse(self.report.exists())
 
 
 if __name__=='__main__':unittest.main()

@@ -268,6 +268,44 @@ class SummaryAuditTest(unittest.TestCase):
         self.result = ahw.select_references(
             [inside, old], self.window, context=self.context)
 
+    def test_query_endpoints_are_metadata_not_alerts(self):
+        w = ahw.build_window(CHAT_ID, 3, now=NOW + 42)
+        pool = ahw.ReferenceResult(window=w, rejected=[
+            {'_epoch':w.start_epoch - 20, 'reason':'out_of_window'},
+            {'_epoch':w.end_epoch - 20, 'reason':'not_directly_relevant'}])
+        for clause in ('按提供的窗口，2026-11-22 12:00 之后、截至 2026-11-25 12:00',
+                       '按本轮提供的窗口，2026-11-22 12:00 之后至 2026-11-25 12:00',
+                       '查询范围：2026-11-22T04:00:42Z 至 2026-11-25T04:00:42Z',
+                       '在 2026-11-22 12:00 ~ 2026-11-25 12:00 窗口内',
+                       '**查询窗口**：`2026-11-22 12:00` 至 `2026-11-25 12:00`',
+                       '从 2026-11-22 12:00 到 2026-11-25 12:00，未检索到相关告警',
+                       '窗口起始时间：2026-11-22 12:00；查询窗口截止时间：2026-11-25 12:00',
+                       '以 2026-11-25 12:00 为基准，告警参考群仅采用 2026-11-22 12:00 之后的消息'):
+            with self.subTest(clause=clause):
+                result = ahw.audit_summary('## 告警参考来源\n' + clause + '，未召回直接相关告警。', pool)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['approved'], [])
+
+    def test_range_exception_only_applies_to_its_own_time_occurrences(self):
+        w = self.window
+        pool = ahw.ReferenceResult(window=w, rejected=[{'message_id':'om_bad', 'url':'https://example.invalid/bad',
+            '_epoch':w.end_epoch, 'reason':'not_directly_relevant'}])
+        prefix = '## 告警参考来源\n查询窗口：2026-11-22 12:00 至 2026-11-25 12:00，未召回；'
+        for suffix, kinds in [('告警发生于 2026-11-25 12:00', {'alert_time'}),
+                              ('证据 [alert-ref:om_bad]，裸 ID om_bad', {'alert_ref','message_id'}),
+                              ('见 https://example.invalid/bad', {'alert_url'}),
+                              ('另查 [alert-ref:om_unknown]', {'alert_ref'})]:
+            with self.subTest(suffix=suffix):
+                audit = ahw.audit_summary(prefix + suffix, pool)
+                self.assertEqual({b['kind'] for b in audit['blocked']}, kinds)
+        # 边界本身作为事件证据（不带范围标签），或标签后的范围不真实，均不豁免。
+        for text in ('告警发生在 2026-11-22 12:00 至 2026-11-25 12:00',
+                     '告警发生窗口：2026-11-22 12:00 至 2026-11-25 12:00',
+                     '告警从 2026-11-22 12:00 到 2026-11-25 12:00，未召回其他告警',
+                     '查询窗口：2026-11-22 12:00 至 2026-11-25 12:01',
+                     '窗口内未召回；但告警发生于 2026-11-25 12:00'):
+            self.assertFalse(ahw.audit_summary('## 告警参考来源\n'+text, pool)['ok'], text)
+
     def test_out_of_window_marker_rejected(self):
         summary = ("## 五、告警参考来源\n"
                    "已查阅 [alert-ref:om_in_ref]；另参考 [alert-ref:om_old_ref] 的旧结论。")

@@ -411,6 +411,55 @@ def _scope_text(text: str, section_heading: Optional[str]) -> str:
     return "\n".join(scope)
 
 
+# 只豁免明确声明为本次查询范围的一对端点；不是按整行、更不是按时间值全局豁免。
+_STAMP = _WALLCLOCK_RE.pattern
+_WINDOW_LABEL = (r"(?:(?:查询|检索|统计|滚动|提供的|给定的|指定的|本轮|本次|时间|历史)"
+                 r"(?:时间|历史)?窗口|(?:查询|检索|统计)(?:时间)?(?:范围|区间)|(?<!\w)窗口)")
+_RANGE_PAIR = (rf"(?P<start>{_STAMP})[ \t]*(?:之?后[ \t]*)?(?:[、,，][ \t]*)?"
+               rf"(?:截至|截止(?:到)?|至|到|~|～|—|–|→|-)[ \t]*(?P<end>{_STAMP})")
+_WINDOW_RANGES = (
+    re.compile(_WINDOW_LABEL + r"(?:内)?[ \t]*(?:为|是)?[ \t]*[：:,，(（\[]?[ \t]*(?:自|从)?[ \t]*" + _RANGE_PAIR),
+    re.compile(_RANGE_PAIR + r"[ \t]*[)）\]]?[ \t]*的?[ \t]*" + _WINDOW_LABEL + r"内"),
+    re.compile(r"(?:^|(?<=[\n。；;：:，,]))[ \t]*(?:自|从)[ \t]*" + _RANGE_PAIR +
+               r"(?=[ \t]*(?:期间|内)?[ \t]*[，,：:]?[ \t]*(?:未召回|未检索到|未查询到)[^。；;\n]{0,16}告警)"),
+)
+# 单个显示端点必须有明确的范围角色；裸时间或“告警发生于”走普通事件审计。
+_SINGLE_BOUNDARIES = (
+    ('start_epoch', re.compile(_WINDOW_LABEL + rf"[ \t]*(?:起点|开始(?:时间)?|起始(?:时间)?|下界)[：:为是 \t]*(?P<value>{_STAMP})")),
+    ('end_epoch', re.compile(_WINDOW_LABEL + rf"[ \t]*(?:终点|末尾|截至|截止(?:时间)?|结束(?:时间)?|上界)[：:为是 \t]*(?P<value>{_STAMP})")),
+    ('end_epoch', re.compile(rf"以[ \t]*(?P<value>{_STAMP})[ \t]*为基准[，,的 \t]*(?=告警参考群|滚动)")),
+    ('start_epoch', re.compile(rf"告警参考群仅采用[ \t]*(?P<value>{_STAMP})[ \t]*之后的消息")),
+)
+
+
+def _boundary_matches(text, endpoint, tz):
+    epoch = parse_epoch(text, tz)
+    if epoch is None:
+        return False
+    # 边界按文字自身的显示精度比较；不能沿用事件匹配的两分钟容差。
+    unit = 1 if re.search(r"[ T]\d{2}:\d{2}:\d{2}", text) else 60
+    return math.floor(epoch / unit) == math.floor(endpoint / unit)
+
+
+def _event_time_scope(scope, window, tz):
+    if window is None:
+        return scope
+    # Markdown 加粗或行内代码不改变一个时间是不是窗口边界；只规范化时间审计副本。
+    scope = re.sub(r'[*`]', ' ', scope)
+
+    def remove_range(match):
+        if (_boundary_matches(match['start'], window.start_epoch, tz)
+                and _boundary_matches(match['end'], window.end_epoch, tz)):
+            return ' '  # 此模式只能消费范围标签、连接词和两个端点，不能吞掉同句中的事件。
+        return match[0]
+    for pattern in _WINDOW_RANGES:
+        scope = pattern.sub(remove_range, scope)
+    for endpoint, pattern in _SINGLE_BOUNDARIES:
+        bound = getattr(window, endpoint)
+        scope = pattern.sub(lambda m: ' ' if _boundary_matches(m['value'], bound, tz) else m[0], scope)
+    return scope
+
+
 def _match_epoch(epoch: float, pairs: list) -> Optional[dict]:
     """在 (epoch, item) 列表里按容差找命中；返回条目或 None。"""
     for ref_epoch, item in pairs:
@@ -495,7 +544,7 @@ def audit_summary(summary_text: str, result: ReferenceResult,
                             "reason": rej_by_id[mid]["reason"]})
 
     # 4) 墙钟时间：epoch 容差归一化匹配；段内无匹配则忽略，不臆测归属。
-    for cite in _WALLCLOCK_RE.findall(scope):
+    for cite in _WALLCLOCK_RE.findall(_event_time_scope(scope, result.window, tz_offset_hours)):
         epoch = parse_epoch(cite, tz_offset_hours)
         if epoch is None:
             continue
