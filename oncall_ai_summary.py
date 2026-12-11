@@ -138,9 +138,8 @@ def render_chat(messages, limit, runner=None, ocr=True):
         body = " ".join(body.split("\n"))
         if len(body) > 600:
             body = body[:600] + "…"
-        if ocr and runner and "[Image" in body:
-            key = core.extract_img_key(body)
-            if key:
+        if ocr and runner:
+            for key in core.message_image_keys(m)[:1]:
                 txt = core.ocr_image(runner, m.get("message_id"), key)
                 if txt:
                     # OCR 是多行排版文本，压成一行以免破坏「一条消息一行」的结构
@@ -179,7 +178,7 @@ def resolve_target(args, runner):
             # 监控已核对同一卡片和工单页。小段元数据通过临时 stdin 传递，不进进程参数。
             try:
                 ticket = json.loads(sys.stdin.read(16385))
-                if (not isinstance(ticket, dict) or set(ticket) - {"ticket_no", "ticket_title", "reporter_name"}
+                if (not isinstance(ticket, dict) or set(ticket) - {"ticket_no", "ticket_title", "reporter_name", "start_source", "session_start_time"}
                         or any(not isinstance(v, str) for v in ticket.values())):
                     raise ValueError()
             except (OSError, ValueError) as exc:
@@ -222,9 +221,10 @@ def resolve_target(args, runner):
             raise RuntimeError("工单 %s 已结束（%s），值班号群已关闭，无需分析"
                                % (tno, tmeta.get("closure_type") or "-"))
         info["transfer_time"] = tmeta.get("transfer_time")
+        info.update({k:tmeta[k] for k in ('session_start_time','start_source') if tmeta.get(k)})
         info["session_end_time"] = tmeta.get("session_end_time")
-        core.log("[ticket] %s -> %s (转人工 %s)"
-                 % (tno, tmeta["chat_id"], tmeta.get("transfer_time")))
+        core.log("[ticket] %s -> %s (会话边界 %s)"
+                 % (tno, tmeta["chat_id"], core.round_start(info)))
         return (tmeta["chat_id"], (tmeta.get("requester") or "工单页直取"),
                 card.get("message_id") or tmeta["chat_id"], info)
 
@@ -419,7 +419,7 @@ def main():
 
     if args.task_key and not re.fullmatch(r"ai_[0-9a-f]{32}", args.task_key):
         ap.error("--task-key 格式无效")
-    analysis_key = args.task_key or task_key(ticket.get("ticket_no"), ticket.get("transfer_time"),
+    analysis_key = args.task_key or task_key(ticket.get("ticket_no"), core.round_start(ticket),
                                              chat_id, args.since)
     # 同一个群的新轮次不复用前一问题的输出文件；手动旧入口仍保持原文件名。
     if args.task_key:
@@ -522,15 +522,24 @@ def _fetch_alert_references(runner, chat_id, chat_text, ticket, days, now=None):
 def _collect_input(args, runner, chat_id, key, ticket, since, chat_path):
     """仅完整分析读取聊天、OCR 和本地历史；引用修订不再执行此步骤。"""
     msgs = None
-    if not args.since:
+    source = (ticket or {}).get('start_source')
+    is_welcome = source == 'ticket_chat_welcome'
+    exact_start = source in ('service_start','ticket_chat_welcome') and not (ticket or {}).get('transfer_time')
+    if exact_start and (not since or since != core.round_since(ticket)):
+        core.log('[warn] 指定的聊天起点与本单不一致，未读取聊天或调用 AI')
+        return 14
+    if not args.since and not exact_start:
         msgs = load_stage2_messages(key)
         if msgs:
             core.log("[chat] 复用阶段二已拉的 %d 条记录（省一次 OpenAPI 往返）" % len(msgs))
     if not msgs:
         if since:
-            core.log("[chat] 按转人工时间拉取, start=%s" % since)
+            core.log("[chat] 按%s拉取, start=%s" % (core.start_label(ticket), since))
         try:
-            msgs = core.fetch_chat_messages(runner, chat_id, args.page_size, page_all=True, since=since)
+            if source == 'service_start' and exact_start:
+                msgs = core.fetch_service_messages(runner, chat_id, since, page_size=args.page_size)
+            else:
+                msgs = core.fetch_chat_messages(runner, chat_id, args.page_size, page_all=True, since=since)
         except RuntimeError as e:
             if "230002" in str(e):
                 # 230002 本身只说明当前身份无法读取；监控须复查工单状态才能跳过。
@@ -539,12 +548,18 @@ def _collect_input(args, runner, chat_id, key, ticket, since, chat_path):
             raise
         core.log("[chat] 拉到 %d 条聊天记录（含历史页）" % len(msgs))
     if not msgs:
-        if getattr(args, "ticket_context_stdin", False):
+        if exact_start or getattr(args, "ticket_context_stdin", False):
             core.log("[warn] 本轮未读取到值班号聊天，不调用 AI、不生成空报告，交由监控重试")
             return 14
         core.log("[warn] 该群没有聊天记录，仍会调用 AI（内容为空）")
 
-    if not args.no_session:
+    if is_welcome:
+        try:
+            msgs = core.bound_welcome_messages(msgs, chat_id, since)
+        except RuntimeError as exc:
+            core.log('[warn] %s；不运行 AI' % exc)
+            return 14
+    elif not exact_start and not args.no_session:
         start = core.find_session_start(msgs)
         if start > 0:
             core.log("[session] 本次问题起点 %s，保留 %d 条，切掉更早的 %d 条" %
@@ -574,9 +589,9 @@ def _collect_input(args, runner, chat_id, key, ticket, since, chat_path):
 
 
 def analyze(args, t0, runner, chat_id, chat_name, key, ticket):
-    since = args.since or core.iso_since((ticket or {}).get('transfer_time'))
+    since = args.since or core.round_since(ticket)
     analysis_key = getattr(args, 'task_key', None) or task_key(
-        (ticket or {}).get('ticket_no'), (ticket or {}).get('transfer_time'), chat_id, args.since)
+        (ticket or {}).get('ticket_no'), core.round_start(ticket), chat_id, args.since)
     pending_path = _repair_path(analysis_key)
     preview = getattr(args, 'dry_run', False)
     repair = None if preview else _repair_state(pending_path)

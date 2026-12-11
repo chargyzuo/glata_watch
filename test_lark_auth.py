@@ -129,6 +129,49 @@ class AuthTests(unittest.TestCase):
                 self.assertEqual(core.ocr_image(runner,'om_fixture','img_fixture'),'fixture error')
 
 
+class OpenApiImageTests(unittest.TestCase):
+    def test_download_then_ocr_and_remove_private_temporary_original(self):
+        runner = SimpleNamespace(lark='/fixture/cli')
+        paths = []
+
+        def download(cmd, **kwargs):
+            self.assertEqual(cmd[:3], ['/fixture/cli', 'im', '+messages-resources-download'])
+            for flag, value in {'--type':'image', '--as':'user', '--format':'json',
+                                '--message-id':'om_fixture', '--file-key':'img_fixture'}.items():
+                self.assertEqual(cmd[cmd.index(flag)+1], value)
+            path = Path(kwargs['cwd']) / cmd[-1]
+            paths.append(path)
+            path.write_bytes(b'fixture')
+            return SimpleNamespace(returncode=0, stdout='{"ok":true,"identity":"user"}', stderr='')
+
+        def ocr(path, timeout, *, report_errors):
+            self.assertFalse(report_errors)
+            self.assertEqual(Path(path).read_bytes(), b'fixture')
+            return '示例报错'
+
+        with patch.object(core.subprocess,'run',side_effect=download),patch.object(core,'_ocr_vision',side_effect=ocr):
+            self.assertEqual(core.read_image_openapi(runner,'om_fixture','img_fixture'),
+                             {'status':'ok','ocr_text':'示例报错'})
+        self.assertTrue(paths)
+        self.assertFalse(paths[0].exists())
+
+    def test_api_error_or_wrong_identity_never_reads_any_image(self):
+        runner = SimpleNamespace(lark='/fixture/cli')
+        with patch.object(core,'_ocr_vision') as ocr, patch.object(core.subprocess,'run') as run:
+            for rc, body, expected in [
+                    (5, {'ok':False,'error':{'code':230002}}, {'status':'download_failed','api_code':'230002'}),
+                    (3, {'ok':False,'error':{'type':'authentication','message':'private value'}}, {'status':'authorization_required'}),
+                    (0, {'ok':True,'identity':'bot'}, {'status':'identity_unverified'}),
+                    (0, {'ok':True,'identity':'user'}, {'status':'download_failed'})]:
+                with self.subTest(expected=expected):
+                    run.return_value=SimpleNamespace(returncode=rc,stdout=json.dumps(body),stderr='')
+                    self.assertEqual(core.read_image_openapi(runner,'om_fixture','img_fixture'),expected)
+            run.reset_mock()
+            self.assertEqual(core.read_image_openapi(runner,'om_fixture','../img_fixture'),{'status':'invalid_resource'})
+            self.assertEqual(core.read_image_openapi(SimpleNamespace(lark=None),'om_fixture','img_fixture'),{'status':'identity_unverified'})
+            run.assert_not_called(); ocr.assert_not_called()
+
+
 class AuthRecoveryTests(unittest.TestCase):
     """只用合成 CLI/终端，不发起真实授权、不读钥匙串。"""
     url = 'https://accounts.feishu.cn/oauth/v1/device/verify?flow_id=fixture&user_code=FIXTURE'

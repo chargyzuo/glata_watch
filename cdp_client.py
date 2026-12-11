@@ -9,6 +9,7 @@
 """
 
 import argparse
+import datetime as dt
 import fcntl
 import json
 import os
@@ -593,6 +594,50 @@ def _ts_no_session(conn, ticket_no, fields, deadline, poll):
     return False
 
 
+# 只读同一工单的明细字段；不切换标签，不将聊天、备注或创建/更新时间当服务开始时间。
+_HELPDESK_START_JS = r"""((no,cid)=>{
+ const clean=s=>(s||'').trim().toLowerCase(), tabs=[...document.querySelectorAll('[role=tab]')];
+ const detail=tabs.find(t=>['工单明细','ticket details','ticket detail','details'].includes(clean(t.textContent)) && t.getAttribute('aria-selected')==='true');
+ if(location.origin!=='https://glata.bytedance.com'||!location.pathname.endsWith('/detail/'+no)||!detail)return null;
+ const p=document.getElementById(detail.getAttribute('aria-controls')), vals=new Map(); if(!p)return null;
+ for(const row of p.querySelectorAll('.ticket-basic-info-content > *')){
+  if(row.children.length===2)vals.set(clean(row.children[0].textContent),row.children[1].textContent.trim());
+ }
+ const get=(...names)=>names.map(k=>vals.get(k)).find(Boolean)||'';
+ const desk=get('值班号工单编号','helpdesk ticket id','helpdesk ticket number');
+ const zh=['值班号','helpdesk'].includes(clean(get('创建方式','creation method','creation mode'))) && ['lark值班号','lark helpdesk','feishu helpdesk'].includes(clean(get('工单来源','ticket source','source')));
+ const en=clean(get('ticket source'))==='on-call' && clean(get('channel'))==='lark on-call';
+ if(get('工单编号','ticket id','ticket number')!=='IT-'+no||get('值班号会话编号','helpdesk session chat id')!==cid||
+    !/^\d+$/.test(desk)||!(zh||en))return null;
+ // 时间区为键值列表。只认与创建/更新时间同组的结构化行，不读取描述中仿写的标签。
+ const labels=['服务开始时间','service start time','reported date'];
+ const rows=[...p.querySelectorAll('div')].filter(r=>r.children.length===2 &&
+    !r.children[0].children.length && labels.includes(clean(r.children[0].textContent)) &&
+    [...r.parentElement.children].some(s=>['创建时间','created','created at'].includes(clean(s.firstElementChild?.textContent))) &&
+    [...r.parentElement.children].some(s=>['更新时间','updated time','updated at'].includes(clean(s.firstElementChild?.textContent))));
+ if(rows.length!==1)return null;
+ return {desk,service:rows[0].children[1].innerText.trim().replace(/\s+/g,' ')};
+})(%s,%s)"""
+
+
+def _helpdesk_start(conn, ticket_no, fields):
+    if (fields.get('ticket_id') != 'IT-'+str(ticket_no) or fields.get('closed') or fields.get('_login_page')
+            or fields.get('transfer_time') or not re.fullmatch(r'oc_[0-9a-f]{32}',fields.get('chat_id') or '')):
+        return None
+    rec = conn.ev(_HELPDESK_START_JS % (json.dumps(str(ticket_no)), json.dumps(fields['chat_id'])))
+    if (not isinstance(rec, dict) or not re.fullmatch(r'\d+', str(rec.get('desk') or ''))
+            or not isinstance(rec.get('service'), str)
+            or not re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', rec['service'])):
+        return None
+    try:
+        value = dt.datetime.fromisoformat(rec['service'])
+    except ValueError:
+        return None
+    if value > dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(tzinfo=None):
+        return None
+    return dict(session_start_time=rec['service'], start_source='service_start', helpdesk_ticket=rec['desk'])
+
+
 def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
     """打开工单详情页并抽取字段。返回 dict；失败抛对应分类异常。
 
@@ -657,6 +702,18 @@ def read_ticket(ticket_no, timeout=30, poll=0.8, verbose=False):
                     sys.stderr.write("[ticket] %s chat_id=%s transfer=%s\n"
                                      % (ticket_no, f["chat_id"], f["transfer_time"]))
                 return f
+            if f.get('chat_id') and not f.get('transfer_time') and not f.get('closed'):
+                fallback = _helpdesk_start(conn, ticket_no, f)
+                if fallback:
+                    # 复核本单和会话，避免导航或异步渲染切换后拼接两个页面的字段。
+                    current = parse_fields(conn.ev('document.body.innerText') or '')
+                    if (current.get('ticket_id') == 'IT-'+str(ticket_no) and current.get('chat_id') == f['chat_id']
+                            and not current.get('closed') and not current.get('_login_page')):
+                        if not current.get('transfer_time'):
+                            current.update(fallback)
+                        current.update(ticket_no=str(ticket_no), url=target)
+                        current.pop('_login_page', None)
+                        return current
             # 缺字段本身不是无会话。连续读到匹配单号的人工 Incident，再核对结构化来源和流转。
             candidate = (f.get('ticket_id') == 'IT-' + str(ticket_no) and not f.get('chat_id')
                          and not f.get('transfer_time') and (f.get('form_type') or '').lower() == 'incident'

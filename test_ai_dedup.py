@@ -77,6 +77,16 @@ class DedupTests(unittest.TestCase):
         self.assertEqual(state['pending'][original['message_id']]['retry'],4)
         self.assertIn(card(2)['message_id'],state['seen'])
 
+    def test_locate_failures_do_not_consume_first_analysis_repair(self):
+        original=card(1); mid=original['message_id']
+        state={'seen':[], 'pending':{mid:{'retry':5,'fail_reason':'fields_not_ready','next_retry':0}},'tasks':{}}
+        _,state,jobs=self.process([[original]],self.locate,state)
+        self.assertEqual(state['pending'][mid]['retry'],0)
+        jobs[mid].update(p=Mock(poll=lambda:11),fh=Mock(),chat_id='oc_fixture',started=0,forced=False)
+        with patch.object(watch,'save_state'),patch.object(watch,'log'):
+            watch.collect_jobs(jobs,state,SimpleNamespace(timeout=300))
+        self.assertEqual(state['pending'][mid]['retry'],1);self.assertNotIn(mid,state['seen'])
+
     def test_repeated_failures_reach_limit_without_reset(self):
         key=guard.task_key('51234567','2026-11-20 15:04:31')
         original=card(1);mid=original['message_id']

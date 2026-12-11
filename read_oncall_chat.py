@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 from project_config import get_setting, get_ocr_settings, user_ids
@@ -522,12 +523,113 @@ def ticket_info(ticket_no, force=False):
         _record_ticket_failure(ticket_no, TICKET_FAIL_PARSE, "工单页未给出会话编号")
         log("[ticket] 工单页未给出会话编号: %s" % ticket_no)
         return None
+    # 同一值班号工单已有旧版绑定时，保留原任务键和续聊入口，不能因为读取规则升级而再次开场。
+    if (hit and hit.get('start_source') == 'ticket_chat_welcome' and hit.get('session_start_time')
+            and not meta.get('transfer_time') and meta.get('start_source') == 'service_start'
+            and hit.get('chat_id') == meta.get('chat_id') and hit.get('helpdesk_ticket')
+            and hit['helpdesk_ticket'] == meta.get('helpdesk_ticket')):
+        meta.update(start_source=hit['start_source'], session_start_time=hit['session_start_time'])
     meta["fetched_at"] = time.time()
     cache[str(ticket_no)] = meta
     _save_ticket_cache()
     log("[ticket] %s -> chat_id=%s transfer=%s"
         % (ticket_no, meta.get("chat_id"), meta.get("transfer_time")))
     return meta
+
+
+def round_start(meta):
+    meta = meta or {}
+    if meta.get('transfer_time'):
+        return meta['transfer_time']
+    if meta.get('start_source') in ('service_start','ticket_chat_welcome'):
+        return meta.get('session_start_time')
+    return None
+
+
+def start_label(meta):
+    return '转人工时间' if (meta or {}).get('transfer_time') else {
+        'service_start':'服务开始时间', 'ticket_chat_welcome':'已绑定的欢迎卡时间',
+    }.get((meta or {}).get('start_source'), '转人工时间')
+
+
+def round_since(meta):
+    meta = meta or {}
+    exact = not meta.get('transfer_time') and meta.get('start_source') in ('service_start','ticket_chat_welcome')
+    return iso_since(round_start(meta), 0 if exact else TRANSFER_BUFFER_SEC)
+
+
+def is_helpdesk_welcome(row):
+    return (isinstance(row, dict) and not row.get('deleted') and row.get('msg_type') == 'interactive'
+            and (row.get('sender') or {}).get('sender_type') == 'app'
+            and bool(re.match(r'''^<card\s+title=["'](?:欢迎来到\s*IT\s*值班号|Welcome to (?:the )?IT (?:service|helpdesk))''',
+                              (row.get('content') or '').strip(), re.I)))
+
+
+def bound_welcome_messages(rows, chat, since):
+    """first-session snapshot only: confirm the scoped welcome and remove every following round before OCR/AI."""
+    if not since or any(not isinstance(r,dict) or r.get('chat_id') != chat for r in rows):
+        raise RuntimeError('欢迎卡会话边界或群不一致')
+    events=sorted((r for r in rows if not r.get('deleted')), key=position)
+    if any(not str(r.get('message_position','')).isdigit() for r in events) or len({position(r) for r in events}) != len(events):
+        raise RuntimeError('飞书消息顺序无法核实')
+    expected=since[:16].replace('T',' ')
+    marks=[i for i,r in enumerate(events) if is_helpdesk_welcome(r)]
+    if (not marks or not (events[marks[0]].get('create_time') or '').replace('T',' ').startswith(expected)
+            or sum((events[i].get('create_time') or '').replace('T',' ').startswith(expected) for i in marks)!=1):
+        raise RuntimeError('飞书记录未复核本工单欢迎卡，未扩大读取范围')
+    return list(reversed(events[marks[0]:marks[1] if len(marks)>1 else len(events)]))
+
+
+def fetch_service_messages(runner, chat_id, since, *, until=None, page_size=50):
+    """服务开始时间是服务端精确下界；从旧到新取页，不以欢迎卡为开始条件，遇到下一轮即停。"""
+    if not re.fullmatch(r'oc_[0-9a-f]{32}', chat_id or '') or not re.fullmatch(
+            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00', since or ''):
+        raise RuntimeError('服务开始时间或会话无效，未查询')
+    lo = datetime.datetime.fromisoformat(since)
+    hi = datetime.datetime.fromisoformat(until) if until else datetime.datetime.now(lo.tzinfo)
+    if hi.tzinfo is None or hi <= lo:
+        raise RuntimeError('无效的服务时间窗口')
+    cmd = ['im','+chat-messages-list','--chat-id',chat_id,'--start',since,'--end',hi.isoformat(timespec='seconds'),
+           '--order','asc','--page-size',str(min(max(page_size,1),50)),'--no-reactions','--format','json']
+    deadline = time.monotonic() + 50
+    out, ids, cursors, token, last_pos = [], set(), set(), None, -1
+    for _ in range(20):
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            break
+        data = runner.call(cmd + (['--page-token',token] if token else []), timeout=min(15,remaining)).get('data',{})
+        if not isinstance(data.get('messages'),list) or type(data.get('has_more')) is not bool:
+            raise RuntimeError('值班号分页响应不完整')
+        for row in data['messages']:
+            if not isinstance(row,dict) or row.get('chat_id')!=chat_id:
+                raise RuntimeError('消息不是本工单会话，未使用结果')
+            mid = row.get('message_id')
+            if row.get('deleted') or mid in ids:
+                continue
+            if not mid or not str(row.get('message_position','')).isdigit() or position(row)<=last_pos:
+                raise RuntimeError('消息顺序无法核实')
+            ids.add(mid); last_pos=position(row)
+            raw=row.get('create_time','')
+            try:
+                stamp=datetime.datetime.fromisoformat(raw)
+            except (TypeError,ValueError) as exc:
+                raise RuntimeError('消息时间无法核实') from exc
+            if stamp.tzinfo is None:
+                stamp=stamp.replace(tzinfo=lo.tzinfo)
+            # 某些 CLI 仅显示到分；这种情况下同分钟的秒级裁剪来自已下推的 --start。
+            bound=lo.replace(second=0,microsecond=0) if re.fullmatch(r'\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}',raw) else lo
+            if stamp<bound or stamp>hi:
+                continue
+            if is_helpdesk_welcome(row):
+                return list(reversed(out))
+            out.append(row)
+        if not data['has_more']:
+            return list(reversed(out))
+        token=data.get('page_token')
+        if not isinstance(token,str) or not token or token in cursors:
+            raise RuntimeError('值班号分页游标异常')
+        cursors.add(token)
+    raise RuntimeError('未能在限定范围内完整核实本轮消息')
 
 
 def iso_since(transfer_time, buffer_sec=TRANSFER_BUFFER_SEC):
@@ -640,6 +742,28 @@ def extract_img_key(content):
     return m.group(0) if m else None
 
 
+_IMAGE_KEY = r'img_[A-Za-z0-9_-]+'
+_IMAGE_MARKER = re.compile(r'\[Image:\s*(' + _IMAGE_KEY + r')\s*\]|!\[[^\]\r\n]*\]\((' + _IMAGE_KEY + r')\)')
+
+
+def message_image_keys(row):
+    """只从飞书同条图片/富文本消息的资源标记找键；正文中的裸 ID、网页链接不下载。"""
+    if row.get('deleted') or row.get('msg_type') not in ('image', 'post'):
+        return []
+    content = row.get('content')
+    if not isinstance(content, str):
+        return []
+    keys = [a or b for a, b in _IMAGE_MARKER.findall(content)]
+    if not keys and row['msg_type'] == 'image':
+        try:
+            raw = json.loads(content)
+        except ValueError:
+            raw = None
+        if isinstance(raw, dict) and re.fullmatch(_IMAGE_KEY, str(raw.get('image_key', ''))):
+            keys = [raw['image_key']]
+    return list(dict.fromkeys(keys))
+
+
 def _oclark(runner):
     """取 lark-cli 可执行路径（不依赖 runner.call 的 JSON 解析）。"""
     return getattr(runner, "lark", None) or ((runner.candidates or [None])[0])
@@ -680,7 +804,7 @@ def clean_ocr_text(t, max_len=520):
     return text
 
 
-def _ocr_vision(path, timeout):
+def _ocr_vision(path, timeout, *, report_errors=True):
     """调 macOS Vision 引擎；二进制不存在或失败时返回 None 交由 tesseract 兜底。
     中文截图用 zh+en 模型；纯英文/代码截图（汉字极少）追加跑一次 en-US 模型，
     后者对英文小字明显更准（Pearl/and 不再误识）。"""
@@ -702,8 +826,65 @@ def _ocr_vision(path, timeout):
                 text = t2
         return text
     except Exception as e:
-        log("[warn] Vision OCR 异常，回退 tesseract: %s" % e)
+        if report_errors:
+            log("[warn] Vision OCR 异常，回退 tesseract: %s" % e)
         return None
+
+
+def read_image_openapi(runner, message_id, image_key, *, timeout=18):
+    """本人飞书资源接口 → 临时原图 → 本地 OCR；不回退网页，不持久化原图或失败。"""
+    if not (isinstance(message_id,str) and isinstance(image_key,str)
+            and re.fullmatch(r'om_[A-Za-z0-9_]+', message_id) and re.fullmatch(_IMAGE_KEY, image_key)):
+        return {'status':'invalid_resource'}
+    lark = getattr(runner, 'lark', None)
+    if not lark:
+        return {'status':'identity_unverified'}
+    deadline = time.monotonic() + timeout
+    try:
+        with tempfile.TemporaryDirectory(prefix='glata-image-') as work:
+            name = 'image.png'
+            path = os.path.join(work, name)
+            r = subprocess.run([lark, 'im', '+messages-resources-download', '--message-id', message_id,
+                                '--file-key', image_key, '--type', 'image', '--as', 'user', '--format', 'json',
+                                '--output', name], cwd=work, env=lark_env(), capture_output=True, text=True,
+                               timeout=min(12, timeout))
+            try:
+                body = json.loads((r.stderr or r.stdout) if r.returncode else r.stdout)
+            except (ValueError, TypeError):
+                body = {}
+            body = body if isinstance(body, dict) else {}
+            if r.returncode or body.get('ok') is not True:
+                error = body.get('error')
+                error = error if isinstance(error, dict) else {}
+                status = 'authorization_required' if error.get('type') == 'authentication' else 'download_failed'
+                code = str(error.get('code') or '')
+                return {'status':status, **({'api_code':code} if re.fullmatch(r'\d{3,9}',code) else {})}
+            if body.get('identity') != 'user':
+                return {'status':'identity_unverified'}
+            if not os.path.isfile(path) or os.path.islink(path) or not os.path.getsize(path):
+                return {'status':'download_failed'}
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                return {'status':'timeout'}
+            text = _ocr_vision(path, remaining/3, report_errors=False)
+            if not text:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    return {'status':'timeout'}
+                try:
+                    result = subprocess.run([TESSERACT, path, 'stdout', '-l', OCR_LANG, '--psm', '6'],
+                                            capture_output=True, text=True, timeout=remaining)
+                except FileNotFoundError:
+                    return {'status':'no_text' if text == '' else 'ocr_unavailable'}
+                if result.returncode != 0:
+                    return {'status':'ocr_failed'}
+                text = result.stdout
+            text = clean_ocr_text(text)
+            return {'status':'ok','ocr_text':text} if text else {'status':'no_text'}
+    except subprocess.TimeoutExpired:
+        return {'status':'timeout'}
+    except OSError:
+        return {'status':'local_io_failed'}
 
 
 def ocr_image(runner, message_id, img_key, timeout=60):
@@ -869,14 +1050,17 @@ def process_card(runner, card, cache, chat_page_size):
         return result, cache
 
     # 用转人工时间做会话起点（留 90s 缓冲，确保包含开场欢迎卡）
-    since = iso_since((tmeta or {}).get("transfer_time"))
+    since = round_since(tmeta)
     result["since"] = since
     if since:
-        log("[chat] 按转人工时间切片, start=%s" % since)
+        log("[chat] 按%s切片, start=%s" % (start_label(tmeta), since))
 
     try:
-        msgs = fetch_chat_messages(runner, group["chat_id"], chat_page_size,
-                                   page_all=True, page_limit=20, since=since)
+        if (tmeta or {}).get('start_source') == 'service_start' and not tmeta.get('transfer_time'):
+            msgs = fetch_service_messages(runner, group['chat_id'], since, page_size=chat_page_size)
+        else:
+            msgs = fetch_chat_messages(runner, group["chat_id"], chat_page_size,
+                                       page_all=True, page_limit=20, since=since)
     except Exception as e:
         err = str(e)
         if "230002" in err:
@@ -891,6 +1075,11 @@ def process_card(runner, card, cache, chat_page_size):
             log("[error] 拉取聊天记录失败: %s" % err)
         return result, cache
 
+    if (tmeta or {}).get('start_source') == 'ticket_chat_welcome':
+        try:
+            msgs = bound_welcome_messages(msgs, group['chat_id'], since)
+        except RuntimeError as exc:
+            result.update(status='chat_fetch_failed', error=str(exc)); return result, cache
     result["messages"] = msgs
     result["message_count"] = len(msgs)
     log("[chat] 拉到 %d 条聊天记录" % len(msgs))

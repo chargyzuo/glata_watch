@@ -346,6 +346,61 @@ const location={pathname:'/ens/engineer/serviceTicket/detail/51234567'};
                 self.assertIs((json.loads(raw) or {}).get('match',False),expected)
 
 
+class HelpdeskServiceStartTests(unittest.TestCase):
+    def test_invalid_service_start_fails_closed(self):
+        fields={'ticket_id':'IT-12345678','chat_id':'oc_'+'a'*32}
+        for value in (None, '--', '2025-02-30 12:00:00', '2099-01-01 00:00:00', '12:00:00'):
+            conn=Mock(); conn.ev.return_value={'desk':'123','service':value}
+            self.assertIsNone(cdp._helpdesk_start(conn,'12345678',fields))
+        self.assertIsNone(cdp._helpdesk_start(Mock(),'00000001',fields))
+
+    def test_read_binds_verified_start_without_inventing_transfer(self):
+        n='52269457'; chat='oc_'+'a'*32
+        body='工单编号\nIT-'+n+'\n值班号会话编号\n'+chat+'\n表单类型\nService Request\n工单来源\nLark值班号\n服务开始时间\n2026-01-02\n10:01:00'
+        class Conn(_FakeConn):
+            def ev(self,expr):
+                if expr=='document.body.innerText': return body
+                if expr == cdp._HELPDESK_START_JS % ('"'+n+'"', '"'+chat+'"'):
+                    return {'desk':'123','service':'2026-01-02 10:01:00'}
+                raise AssertionError('不应打开聊天或读取欢迎卡')
+        with patch.object(cdp,'ensure_chrome',return_value=True),patch.object(cdp,'_pick_page',return_value={'webSocketDebuggerUrl':'fixture'}),patch.object(cdp,'_Conn',return_value=Conn([])):
+            meta=cdp.read_ticket(n,timeout=.1,poll=.001)
+        self.assertIsNone(meta['transfer_time']); self.assertEqual(meta['start_source'],'service_start')
+        self.assertEqual(core.round_since(meta),'2026-01-02T10:01:00+08:00')
+        self.assertEqual(core.round_since({'transfer_time':'2026-01-02 10:01:00'}),'2026-01-02T09:59:30+08:00')
+
+    def test_service_start_needs_no_welcome_and_keeps_second_precision(self):
+        chat='oc_'+'a'*32; start='2026-01-02T14:10:34+08:00'
+        def row(i,at,w=False):
+            return dict(message_position=i,message_id='om_fixture'+str(i),chat_id=chat,create_time='2026-01-02 '+at,
+                        sender={'sender_type':'app' if w else 'user'},msg_type='interactive' if w else 'text',
+                        content='<card title="欢迎来到 IT 值班号 🙌">' if w else 'test')
+        before,edge,later,welcome,other = row(1,'14:10:33'),row(2,'14:10:34'),row(3,'14:11:12'),row(4,'15:00:00',True),row(5,'15:01:00')
+        runner=Mock();runner.call.side_effect=[{'data':{'messages':[before,edge],'has_more':True,'page_token':'next'}},
+                                                 {'data':{'messages':[later,welcome,other],'has_more':False}}]
+        self.assertEqual(core.fetch_service_messages(runner,chat,start),[later,edge])
+        for call in runner.call.call_args_list:
+            args=call.args[0];self.assertEqual(args[args.index('--start')+1],start);self.assertEqual(args[args.index('--order')+1],'asc')
+        runner.call.side_effect=None;runner.call.return_value={'data':{'messages':[dict(edge,chat_id='elsewhere')],'has_more':False}}
+        with self.assertRaises(RuntimeError):core.fetch_service_messages(runner,chat,start)
+
+    def test_refresh_preserves_old_helpdesk_round_for_same_desk_only(self):
+        chat='oc_'+'a'*32; n='12345678';old=dict(ticket_no=n,chat_id=chat,closed=False,transfer_time=None,
+                         start_source='ticket_chat_welcome',session_start_time='2026-01-02 14:07:58',helpdesk_ticket='123')
+        for desk,expected in [('123','ticket_chat_welcome'),('124','service_start')]:
+            fresh=dict(old,start_source='service_start',session_start_time='2026-01-02 14:10:34',helpdesk_ticket=desk)
+            with patch.object(core,'_load_ticket_cache',return_value={n:old.copy()}),patch.object(core,'_save_ticket_cache'),patch.object(core,'log'),patch.object(cdp,'read_ticket',return_value=fresh):
+                self.assertEqual(core.ticket_info(n,force=True)['start_source'],expected)
+
+    def test_actual_messages_cut_at_next_welcome_even_in_reverse_order(self):
+        def row(pos,when,card=False):
+            return dict(message_position=pos,chat_id='group',create_time=when,sender={'sender_type':'app' if card else 'user'},msg_type='interactive' if card else 'text',content='<card title="欢迎来到 IT 值班号 🙌">' if card else 'data')
+        a=row(1,'2026-01-02 09:59',True); b=row(2,'2026-01-02 10:03'); c=row(3,'2026-01-02 10:05',True); d=row(4,'2026-01-02 10:06'); since='2026-01-02T09:59:59+08:00'
+        self.assertEqual(core.bound_welcome_messages([d,c,b,a],'group',since),[b,a])
+        for rows in ([b], [dict(a,sender={'sender_type':'user'}),b], [a,dict(b,chat_id='other')], [a,dict(c,create_time=a['create_time'])], [dict(a,message_position=None)]):
+            with self.assertRaises(RuntimeError):core.bound_welcome_messages(rows,'group',since)
+
+
 class ReadTicketClassificationTests(unittest.TestCase):
     def _read(self, texts, timeout=1.0, poll=0.01):
         with patch.object(cdp, "ensure_chrome", return_value=True), \

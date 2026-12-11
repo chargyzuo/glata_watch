@@ -143,8 +143,9 @@ def locate_group(runner, card, cache):
             info["session_end_time"] = tmeta.get("session_end_time")
             info["closed"] = bool(tmeta.get("closed"))
             info["closure_type"] = tmeta.get("closure_type")
-            log("[ticket] %s -> %s (转人工 %s%s)"
-                % (tno, tmeta["chat_id"], tmeta.get("transfer_time"),
+            info.update({k:tmeta[k] for k in ('session_start_time','start_source') if tmeta.get(k)})
+            log("[ticket] %s -> %s (%s %s%s)"
+                % (tno, tmeta["chat_id"], core.start_label(info), core.round_start(info),
                    (", 已结束: %s" % tmeta.get("closure_type")) if tmeta.get("closed") else ""))
             return ({"chat_id": tmeta["chat_id"], "name": "工单页直取"},
                     cache, info, "ticket_page")
@@ -179,7 +180,7 @@ def start_ai_job(chat_id, args, since=None, analysis_key=None, ticket=None):
     fh = open(log_path, "w", encoding="utf-8")
     try:
         if ticket:
-            context = {k: str(ticket[k])[:1024] for k in ("ticket_no", "ticket_title", "reporter_name")
+            context = {k: str(ticket[k])[:1024] for k in ("ticket_no", "ticket_title", "reporter_name", "start_source", "session_start_time")
                        if ticket.get(k)}
             cmd.append("--ticket-context-stdin")
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as metadata:
@@ -418,7 +419,7 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                     log("[auth] 工单页登录态失效，认证等待第 %d 次（不计入定位预算），%ds 后重试"
                         % (auth_n, RETRY_GAP))
                 else:
-                    n = prev.get("retry", 0) + 1
+                    n = prev.get('locate_retry', 0 if prev.get('task_key') else prev.get('retry', 0)) + 1
                     label = reason_labels.get(reason, "工单页未取到 chat_id")
                     if n >= RETRY_MAX:
                         log("[giveup] %s 重试 %d 次仍读不到工单页（%s），放弃"
@@ -426,7 +427,8 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                         state["seen"].append(mid)
                         state["pending"].pop(mid, None)
                     else:
-                        state["pending"][mid] = dict(prev, retry=n, at=card.get("create_time"),
+                        state["pending"][mid] = dict(prev, retry=prev.get('retry', 0) if prev.get('task_key') else n,
+                                                     locate_retry=n, at=card.get("create_time"),
                                                      next_retry=time.time() + RETRY_GAP, fail_reason=reason)
                         state["pending"][mid].pop("auth_retry", None)
                         log("[pending] %s，第 %d 次，%ds 后重试" % (label, n, RETRY_GAP))
@@ -434,13 +436,13 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                 continue
 
             chat_id = group["chat_id"]
-            since = core.iso_since(info.get("transfer_time"))
+            since = core.round_since(info)
             log("[oncall] %s -> %s (%s)%s"
                 % (info.get("reporter_name") or info.get("ticket_no"), group.get("name"), chat_id,
                    (" start=%s" % since) if since else ""))
 
             # 同工单同转人工轮次只由一张主卡片负责；重复通知登记seen，不启动第二个AI。
-            analysis_key = task_key(info.get("ticket_no"), info.get("transfer_time"), chat_id, since)
+            analysis_key = task_key(info.get("ticket_no"), core.round_start(info), chat_id, since)
             tasks = state.setdefault("tasks", {})
             existing = tasks.get(analysis_key)
             # 进程可能在报告落盘后、回收前退出。凭据有效才直接复用，不重新启动模型。
@@ -475,7 +477,9 @@ def process_new(runner, cache, args, state, jobs, baseline_only=False, notifier=
                 log("[wait] %d 单正在并行分析（上限 %d），%s 留到下一轮"
                     % (len(jobs), args.workers, chat_id))
                 continue
-            previous_retry = state["pending"].get(mid, {}).get("retry", 0)
+            previous = state["pending"].get(mid, {})
+            # 定位阶段从未调用 AI。只有属于同一分析键的旧计数才占用其修订/重试预算。
+            previous_retry = previous.get('retry', 0) if previous.get('task_key') == analysis_key else 0
             j = start_ai_job(chat_id, args, since=since, analysis_key=analysis_key, ticket=info)
             j["task_key"] = analysis_key
             j["report_key"] = analysis_key

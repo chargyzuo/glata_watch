@@ -65,6 +65,63 @@ class TicketChatReaderTests(unittest.TestCase):
         self.assertNotIn('--page-all', calls[1])
         self.assertNotIn('--as', calls[1])  # project LarkRunner always enforces --as user.
 
+    def test_service_start_follow_up_reuses_bound_window_without_requiring_welcome(self):
+        self.meta.update(transfer_time=None,start_source='service_start',session_start_time=TRANSFER)
+        binding=chat_binding(TICKET,CHAT,START)
+        m=row('one','2026-06-01 10:00:11',message_position=1)
+        self.runner.call.side_effect=[WHOAMI,page([m])]
+        result=reader.read_ticket_chat(TICKET,KEY,binding)
+        self.assertEqual(result['count'],1)
+        args=self.runner.call.call_args_list[1].args[0];self.assertEqual(args[args.index('--start')+1],START)
+        self.assertIn('asc',args)
+
+    def test_images_only_when_requested_and_bound_to_each_returned_message(self):
+        direct = row('one', '2026-06-01 11:03', '[Image: img_one]', msg_type='image')
+        post = row('two', '2026-06-01 11:02', '![Image](img_two) ![Image](img_two) ![Image](img_three)', msg_type='post')
+        plain = row('plain', '2026-06-01 11:01', '[Image: img_fake]', msg_type='text')
+        before = row('old', '2026-06-01 09:59', '[Image: img_old]', msg_type='image')
+        recalled = row('recalled', '2026-06-01 11:00', '[Image: img_recalled]', msg_type='image', deleted=True)
+        with patch.object(reader.core, 'read_image_openapi', return_value={'status':'ok','ocr_text':'示例文字'}) as image:
+            self.query(page([direct])); image.assert_not_called()
+            self.runner.call.side_effect = [WHOAMI,page([direct,post,plain,before,recalled])]
+            result = reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True)
+        self.assertEqual([a.args[1:] for a in image.call_args_list], [('om_one','img_one'),('om_two','img_two'),('om_two','img_three')])
+        self.assertEqual(result['image_requests'],3)
+        self.assertEqual(result['messages'][0]['images'][0]['ocr_text'],'示例文字')
+        self.assertNotIn('images',result['messages'][2])
+
+    def test_image_budget_and_denial_do_not_discard_text(self):
+        rows = [row(str(i), '2026-06-01 11:03', '[Image: img_one]', msg_type='image') for i in range(6)]
+        with patch.object(reader.core,'read_image_openapi',return_value={'status':'download_failed','api_code':'230002'}) as image:
+            self.runner.call.side_effect=[WHOAMI,page(rows)]
+            result=reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True)
+            self.assertEqual(image.call_count,reader._IMAGE_BUDGET)
+            self.assertEqual(result['messages'][0]['images'][0]['api_code'],'230002')
+            self.assertEqual(result['messages'][-1]['images_skipped'],1)
+            self.runner.call.side_effect=[WHOAMI,page(rows)]
+            self.assertNotIn('messages',reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True,check_only=True))
+            self.assertEqual(image.call_count,reader._IMAGE_BUDGET)
+
+    def test_excludes_images_without_matching_group_or_exact_time(self):
+        no_group = row('unknown','2026-06-01 10:01:01','[Image: img_one]',msg_type='image')
+        del no_group['chat_id']
+        too_early = row('too_early','2026-06-01 10:00:10','[Image: img_two]',msg_type='image')
+        with patch.object(reader.core,'read_image_openapi') as image:
+            self.runner.call.side_effect=[WHOAMI,page([no_group,too_early])]
+            result=reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True)
+            self.assertEqual(result['count'],1)
+            self.assertEqual(result['messages'][0]['images'],[{'status':'message_scope_unverified'}])
+            image.assert_not_called()
+
+    def test_older_image_query_cannot_escape_ticket_window(self):
+        with self.assertRaises(reader.ChatReadError):
+            reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True,before='2026-06-01T09:00:00+08:00')
+        self.factory.assert_not_called()
+        self.runner.call.side_effect=[WHOAMI,page([])]
+        reader.read_ticket_chat(TICKET,KEY,BINDING,with_images=True,before='2026-06-01T11:03:00+08:00')
+        args=self.runner.call.call_args.args[0]
+        self.assertEqual(args[args.index('--end')+1],'2026-06-01T11:03:00+08:00')
+
     def test_check_mode_never_exposes_content_or_url(self):
         data = self.query(page([row('a', '2026-06-01 11:03', 'do not show', message_app_link='https://example.test/x')]), check=True)
         self.assertEqual(data['count'], 1)

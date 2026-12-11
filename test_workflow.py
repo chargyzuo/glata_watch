@@ -151,6 +151,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(rc, 14)
         run.assert_not_called()
 
+    def test_worker_uses_exact_service_start_without_welcome_or_cached_history(self):
+        import oncall_ai_summary as ai
+        ticket={'ticket_no':'12345678','start_source':'service_start','session_start_time':'2026-01-02 14:10:34'}
+        start='2026-01-02T14:10:34+08:00'
+        args=SimpleNamespace(since=start,page_size=50,no_session=False,no_ocr=True,limit=0,dry_run=True)
+        runner=Mock()
+        chat='oc_'+'a'*32
+        messages=[{'create_time':'2026-01-02 14:10:35','content':'本轮第一条消息'}]
+        with patch.object(core,'fetch_service_messages',return_value=messages) as read, \
+             patch.object(core,'fetch_chat_messages') as unbounded, patch.object(core,'find_session_start') as welcome, \
+             patch.object(ai,'history_mod',None), patch.object(core,'log'):
+            output=ai._collect_input(args,runner,chat,'fixture',ticket,start,self.root/'unused.txt')
+            self.assertIn(messages[0]['content'],output[0]); self.assertEqual(output[2],1)
+            self.assertEqual(ai._collect_input(args,runner,chat,'fixture',ticket,'2026-01-02T14:10:00+08:00',self.root/'unused.txt'),14)
+            read.assert_called_once_with(runner,chat,start,page_size=50)
+            unbounded.assert_not_called(); welcome.assert_not_called()
+
     def test_worker_gets_ticket_context_from_stdin_not_command_line(self):
         import oncall_ai_summary as ai
         from io import StringIO
